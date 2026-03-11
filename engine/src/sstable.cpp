@@ -142,6 +142,15 @@ SSTable SSTable::flush(const std::map<std::string, Entry> &snapshot, const std::
 
     sstableFile.write(reinterpret_cast<const char *>(&table.metadata_offset_), sizeof(table.metadata_offset_));
 
+    // Close the write handle before opening the read fd so all buffered data
+    // is flushed to disk. The constructor ran before the file existed, so
+    // read_fd_ is -1 at this point — open it now that the file is complete.
+    sstableFile.close();
+    if (table.read_fd_ >= 0) {
+        ::close(table.read_fd_);
+    }
+    table.read_fd_ = ::open(full_path.c_str(), O_RDONLY);
+
     return table;
 }
 
