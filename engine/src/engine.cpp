@@ -1,9 +1,32 @@
 #include "engine.h"
 
+LRUCache *StorageEngine::cacheShardFor(const std::string &key) const {
+    if (cache_size_ == 0) return nullptr;
+    size_t idx = std::hash<std::string>{}(key) % CACHE_SHARDS;
+    auto &shard = cache_shards_[idx];
+    return shard.has_value() ? &*shard : nullptr;
+}
+
+void StorageEngine::cacheAllShardsInvalidate(const std::string &key) const {
+    if (cache_size_ == 0) return;
+    size_t idx = std::hash<std::string>{}(key) % CACHE_SHARDS;
+    auto &shard = cache_shards_[idx];
+    if (shard) shard->invalidate(key);
+}
+
+void StorageEngine::cacheAllShardsClear() const {
+    for (auto &shard : cache_shards_) {
+        if (shard) shard->clear();
+    }
+}
+
 StorageEngine::StorageEngine(const std::string &data_dir, size_t cache_size)
-    : data_dir_(data_dir), wal_(data_dir + "/log.bin"), memtable_(), seq_number_(1) {
+    : data_dir_(data_dir), wal_(data_dir + "/log.bin"), memtable_(), seq_number_(1), cache_size_(cache_size) {
     if (cache_size > 0) {
-        cache_.emplace(cache_size);
+        size_t shard_capacity = std::max<size_t>(1, cache_size / CACHE_SHARDS);
+        for (auto &shard : cache_shards_) {
+            shard.emplace(shard_capacity);
+        }
     }
 
     try {
@@ -143,8 +166,8 @@ std::future<bool> StorageEngine::delAsync(const std::string &key) {
 }
 
 bool StorageEngine::get(const std::string &key, Entry &out) const {
-    if (cache_) {
-        auto cached = cache_->get(key);
+    if (auto *shard = cacheShardFor(key)) {
+        auto cached = shard->get(key);
         if (cached) {
             out = *cached;
             return true;
@@ -214,8 +237,8 @@ bool StorageEngine::get(const std::string &key, Entry &out) const {
 
     out = *candidate;
 
-    if (cache_) {
-        cache_->put(key, out);
+    if (auto *shard = cacheShardFor(key)) {
+        shard->put(key, out);
     }
 
     return true;
@@ -425,9 +448,7 @@ void StorageEngine::flushThreadLoop() {
                     saveMetadata();
                 }
 
-                if (cache_) {
-                    cache_->clear();
-                }
+                cacheAllShardsClear();
 
                 scheduleCompaction();
             }
@@ -466,9 +487,7 @@ void StorageEngine::clearData() {
     freshVersion->levels.resize(4);
     version_manager_.installVersion(freshVersion);
 
-    if (cache_) {
-        cache_->clear();
-    }
+    cacheAllShardsClear();
 
     try {
         std::filesystem::create_directories(data_dir_ + "/sstables");
@@ -505,9 +524,7 @@ void StorageEngine::writerThreadLoop() {
                         seq_number_++;
                         success = true;
 
-                        if (cache_) {
-                            cache_->invalidate(request->key);
-                        }
+                        cacheAllShardsInvalidate(request->key);
                     }
                     break;
 
@@ -516,9 +533,7 @@ void StorageEngine::writerThreadLoop() {
                     wal_.append(Operation::DELETE, request->key, "", seq_number_);
                     seq_number_++;
 
-                    if (cache_) {
-                        cache_->invalidate(request->key);
-                    }
+                    cacheAllShardsInvalidate(request->key);
                     success = true;
                     break;
 
@@ -531,8 +546,6 @@ void StorageEngine::writerThreadLoop() {
 
             wal_.flush();
 
-            checkFlush();
-
         } catch (const std::exception &e) {
             std::cerr << "Writer thread error: " << e.what() << std::endl;
             for (auto &[req, success] : results) {
@@ -540,9 +553,13 @@ void StorageEngine::writerThreadLoop() {
             }
         }
 
+        // Resolve futures immediately after WAL flush — callers are unblocked
+        // before checkFlush(), which can stall waiting for the flush thread
         for (auto &[req, success] : results) {
             req->completion.set_value(success);
         }
+
+        checkFlush();
     }
 }
 
@@ -790,9 +807,7 @@ void StorageEngine::compactL0toL1() {
         std::filesystem::remove(data_dir_ + "/sstables/sstable_" + std::to_string(id) + ".bin");
     }
 
-    if (cache_) {
-        cache_->clear();
-    }
+    cacheAllShardsClear();
 }
 
 void StorageEngine::compactlevelN(uint32_t level) {
@@ -939,9 +954,7 @@ void StorageEngine::compactlevelN(uint32_t level) {
         std::filesystem::remove(data_dir_ + "/sstables/sstable_" + std::to_string(id) + ".bin");
     }
 
-    if (cache_) {
-        cache_->clear();
-    }
+    cacheAllShardsClear();
 }
 
 void StorageEngine::waitForCompaction() {

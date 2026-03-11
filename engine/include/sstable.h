@@ -16,6 +16,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 class SSTable {
@@ -57,7 +58,10 @@ class SSTable {
     std::vector<IndexEntry> index_;
     std::unique_ptr<BloomFilter> bloom_filter_;
 
-    // File handle caching
+    // Shared read-only file descriptor for concurrent pread() calls in get()
+    int read_fd_{-1};
+
+    // Cached ifstream for sequential access (getData, getFile)
     mutable std::unique_ptr<std::ifstream> cached_file_;
     mutable std::mutex file_mutex_;
 

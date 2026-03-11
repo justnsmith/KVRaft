@@ -1,23 +1,34 @@
 #include "sstable.h"
+#include <cstring>
+#include <fcntl.h>
 
 SSTable::SSTable(const std::string &path) : path_(path) {
     loadMetadata();
+    read_fd_ = ::open(path_.c_str(), O_RDONLY);
 }
 
 SSTable::~SSTable() {
     closeFile();
+    if (read_fd_ >= 0) {
+        ::close(read_fd_);
+        read_fd_ = -1;
+    }
 }
 
 // cppcheck-suppress missingMemberCopy
 SSTable::SSTable(SSTable &&other) noexcept
     : path_(std::move(other.path_)), min_key_(std::move(other.min_key_)), max_key_(std::move(other.max_key_)),
       metadata_offset_(other.metadata_offset_), index_(std::move(other.index_)), bloom_filter_(std::move(other.bloom_filter_)),
-      cached_file_(std::move(other.cached_file_)) {
+      read_fd_(other.read_fd_), cached_file_(std::move(other.cached_file_)) {
+    other.read_fd_ = -1;
 }
 
 SSTable &SSTable::operator=(SSTable &&other) noexcept {
     if (this != &other) {
         closeFile();
+        if (read_fd_ >= 0) {
+            ::close(read_fd_);
+        }
 
         path_ = std::move(other.path_);
         min_key_ = std::move(other.min_key_);
@@ -25,7 +36,9 @@ SSTable &SSTable::operator=(SSTable &&other) noexcept {
         metadata_offset_ = other.metadata_offset_;
         index_ = std::move(other.index_);
         bloom_filter_ = std::move(other.bloom_filter_);
+        read_fd_ = other.read_fd_;
         cached_file_ = std::move(other.cached_file_);
+        other.read_fd_ = -1;
     }
     return *this;
 }
@@ -141,9 +154,6 @@ std::optional<Entry> SSTable::get(const std::string &key) const {
         return std::nullopt;
     }
 
-    // Get the cached file handle
-    std::ifstream &file = getFile();
-
     // Binary search index to find start position
     uint64_t search_start = 0;
     uint64_t search_end = metadata_offset_;
@@ -161,28 +171,50 @@ std::optional<Entry> SSTable::get(const std::string &key) const {
         }
     }
 
-    // Lock for the actual file I/O operations
-    std::lock_guard<std::mutex> lock(file_mutex_);
+    if (read_fd_ < 0) {
+        return std::nullopt;
+    }
 
-    file.seekg(search_start);
+    // Use pread() to read the target range into a local buffer.
+    // pread() is thread-safe on a shared fd — no locking, no seeking needed.
+    size_t chunk_size = search_end - search_start;
+    std::vector<char> buf(chunk_size);
 
-    while (file.tellg() < static_cast<std::streampos>(search_end)) {
+    ssize_t bytes_read = ::pread(read_fd_, buf.data(), chunk_size, static_cast<off_t>(search_start));
+    if (bytes_read <= 0) {
+        return std::nullopt;
+    }
+
+    size_t pos = 0;
+    size_t available = static_cast<size_t>(bytes_read);
+
+    auto read_val = [&](auto &dst) -> bool {
+        constexpr size_t sz = sizeof(dst);
+        if (pos + sz > available) return false;
+        std::memcpy(&dst, buf.data() + pos, sz);
+        pos += sz;
+        return true;
+    };
+
+    while (pos < available) {
         uint64_t seq;
         EntryType type;
         uint32_t keyLen, valueLen;
 
-        if (!file.read(reinterpret_cast<char *>(&seq), sizeof(seq)))
+        if (!read_val(seq) || !read_val(type) || !read_val(keyLen) || !read_val(valueLen))
             break;
-        file.read(reinterpret_cast<char *>(&type), sizeof(type));
-        file.read(reinterpret_cast<char *>(&keyLen), sizeof(keyLen));
-        file.read(reinterpret_cast<char *>(&valueLen), sizeof(valueLen));
+        if (pos + keyLen > available)
+            break;
 
-        std::string k(keyLen, '\0');
-        std::string v(valueLen, '\0');
+        std::string k(buf.data() + pos, keyLen);
+        pos += keyLen;
 
-        file.read(k.data(), keyLen);
+        std::string v;
         if (type == EntryType::PUT) {
-            file.read(v.data(), valueLen);
+            if (pos + valueLen > available)
+                break;
+            v.assign(buf.data() + pos, valueLen);
+            pos += valueLen;
         }
 
         if (k == key) {

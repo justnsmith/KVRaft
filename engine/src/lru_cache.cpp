@@ -4,19 +4,27 @@ LRUCache::LRUCache(size_t capacity) : capacity_(capacity) {
 }
 
 std::optional<Entry> LRUCache::get(const std::string &key) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    // Fast path: shared lock for miss check (common case with small cache / large key space)
+    {
+        std::shared_lock<std::shared_mutex> rlock(mutex_);
+        if (cache_.find(key) == cache_.end()) {
+            return std::nullopt;
+        }
+    }
+
+    // Cache hit: upgrade to exclusive lock to update LRU order
+    std::unique_lock<std::shared_mutex> wlock(mutex_);
     auto it = cache_.find(key);
     if (it == cache_.end()) {
-        return std::nullopt;
+        return std::nullopt; // evicted between the two lock acquisitions
     }
 
     lru_list_.splice(lru_list_.begin(), lru_list_, it->second.list_iter);
-
     return it->second.entry;
 }
 
 void LRUCache::put(const std::string &key, const Entry &entry) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::shared_mutex> lock(mutex_);
     auto it = cache_.find(key);
 
     if (it != cache_.end()) {
@@ -36,13 +44,13 @@ void LRUCache::put(const std::string &key, const Entry &entry) {
 }
 
 void LRUCache::clear() {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::shared_mutex> lock(mutex_);
     cache_.clear();
     lru_list_.clear();
 }
 
 void LRUCache::invalidate(const std::string &key) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::shared_mutex> lock(mutex_);
     auto it = cache_.find(key);
     if (it != cache_.end()) {
         lru_list_.erase(it->second.list_iter);
@@ -51,6 +59,6 @@ void LRUCache::invalidate(const std::string &key) {
 }
 
 size_t LRUCache::size() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::shared_lock<std::shared_mutex> lock(mutex_);
     return cache_.size();
 }
