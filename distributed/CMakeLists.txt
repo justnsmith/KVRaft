@@ -13,6 +13,7 @@ set(DISTRIBUTED_SOURCES
     replication/follower.cpp
     failure/heartbeat.cpp
     membership/node_registry.cpp
+    persistence/raft_persistence.cpp
 )
 
 # Create static library
