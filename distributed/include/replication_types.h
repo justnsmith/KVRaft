@@ -6,7 +6,38 @@
 #include <unordered_map>
 #include <vector>
 
+// Raft RPC message type tag — first byte of every framed message on the wire.
+// Lets the receiver dispatch to the correct handler before deserializing.
+//
+// Frame layout (newline-terminated):
+//   [ 1-byte RaftMessageType ][ serialized payload ]\n
+
 namespace distributed {
+
+// ── Raft wire protocol ────────────────────────────────────────────────────────
+
+enum class RaftMessageType : uint8_t {
+    APPEND_ENTRIES       = 1,
+    APPEND_ENTRIES_REPLY = 2,
+    REQUEST_VOTE         = 3,
+    REQUEST_VOTE_REPLY   = 4,
+};
+
+// Prepend a 1-byte type tag to a serialized Raft payload.
+inline std::string frameRaftMessage(RaftMessageType type, const std::string &payload) {
+    std::string framed;
+    framed.reserve(1 + payload.size());
+    framed += static_cast<char>(static_cast<uint8_t>(type));
+    framed += payload;
+    return framed;
+}
+
+// Read the type tag from the first byte of a framed message.
+inline RaftMessageType peekRaftMessageType(const std::string &framed) {
+    return static_cast<RaftMessageType>(static_cast<uint8_t>(framed[0]));
+}
+
+// ── Raft node state ───────────────────────────────────────────────────────────
 
 enum class NodeRole : uint8_t { LEADER = 0, FOLLOWER = 1, CANDIDATE = 2 };
 
@@ -73,6 +104,57 @@ struct RaftLeaderState {
     // match_index[peer]: index of the highest log entry known to be replicated on that peer.
     // Initialized to 0, advances monotonically.
     std::unordered_map<uint32_t, uint64_t> match_index;
+};
+
+// ── Raft §5.2 — RequestVote RPC ──────────────────────────────────────────────
+
+// Sent by a CANDIDATE to gather votes.
+struct RequestVoteArgs {
+    uint64_t term;           // candidate's current term
+    uint32_t candidate_id;   // node_id of the candidate requesting the vote
+    uint64_t last_log_index; // index of candidate's last log entry
+    uint64_t last_log_term;  // term  of candidate's last log entry
+
+    std::string serialize() const;
+    static RequestVoteArgs deserialize(const std::string &data);
+};
+
+// Response from a potential voter.
+struct RequestVoteReply {
+    uint64_t term;       // receiver's current term (so candidate can update itself)
+    bool vote_granted;   // true when the candidate received this node's vote
+
+    std::string serialize() const;
+    static RequestVoteReply deserialize(const std::string &data);
+};
+
+// ── Raft §5.3 — AppendEntries RPC ────────────────────────────────────────────
+
+// Sent by the LEADER for log replication and as a heartbeat (entries empty).
+struct AppendEntriesArgs {
+    uint64_t term;           // leader's current term
+    uint32_t leader_id;      // so followers can redirect clients
+    uint64_t prev_log_index; // index of log entry immediately preceding new ones
+    uint64_t prev_log_term;  // term  of prev_log_index entry
+    std::vector<LogEntry> entries; // empty for heartbeat
+    uint64_t leader_commit;  // leader's commitIndex
+
+    std::string serialize() const;
+    static AppendEntriesArgs deserialize(const std::string &data);
+};
+
+// Response from a follower.
+// conflict_index / conflict_term implement the fast backup optimisation from
+// the extended Raft paper: when success==false the leader can skip backward by
+// an entire conflicting term rather than one entry at a time.
+struct AppendEntriesReply {
+    uint64_t term;           // receiver's current term (so leader can step down)
+    bool success;            // true if follower's log matched prevLogIndex/prevLogTerm
+    uint64_t conflict_index; // first index of the conflicting term (0 when success==true)
+    uint64_t conflict_term;  // term of the conflicting entry       (0 when success==true)
+
+    std::string serialize() const;
+    static AppendEntriesReply deserialize(const std::string &data);
 };
 
 } // namespace distributed
