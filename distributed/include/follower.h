@@ -13,7 +13,9 @@ namespace distributed {
 
 class Follower {
   public:
-    using ApplyCallback = std::function<void(const LogEntry &)>;
+    using ApplyCallback        = std::function<void(const LogEntry &)>;
+    using RequestVoteHandler   = std::function<RequestVoteReply(const RequestVoteArgs &)>;
+    using AppendEntriesHandler = std::function<AppendEntriesReply(const AppendEntriesArgs &)>;
 
     explicit Follower(const ReplicationConfig &config);
     ~Follower();
@@ -23,6 +25,13 @@ class Follower {
 
     void handleReplication(const ReplicationMessage &msg);
     void setApplyCallback(ApplyCallback cb);
+
+    // Register handlers for the two Raft RPCs.  Must be called before start().
+    // If no handler is set, the dispatcher returns a safe default reply
+    // (vote_granted=false, success=false) so the node participates in the
+    // protocol without crashing.
+    void setRequestVoteHandler(RequestVoteHandler h);
+    void setAppendEntriesHandler(AppendEntriesHandler h);
 
     uint64_t getCurrentTerm() const {
         return current_term_;
@@ -40,7 +49,9 @@ class Follower {
     std::atomic<uint64_t> last_applied_{0};
 
     mutable std::mutex log_mutex_;
-    ApplyCallback apply_callback_;
+    ApplyCallback        apply_callback_;
+    RequestVoteHandler   request_vote_handler_;
+    AppendEntriesHandler append_entries_handler_;
 
     // Listener thread
     std::thread listener_thread_;
@@ -53,6 +64,7 @@ class Follower {
 
     void listenerLoop();
     void handleConnection(int client_fd);
+    void dispatchMessage(int client_fd, const std::string &line);
     void applyLoop();
 };
 

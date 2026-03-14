@@ -4,6 +4,7 @@
 #include <iostream>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <algorithm>
 
 namespace distributed {
 
@@ -105,16 +106,64 @@ void Follower::handleConnection(int client_fd) {
             if (line.empty())
                 continue;
 
+            dispatchMessage(client_fd, line);
+        }
+    }
+}
+
+void Follower::dispatchMessage(int client_fd, const std::string &line) {
+    // The first byte of a framed Raft message is a RaftMessageType tag (values 1–4).
+    // Legacy ReplicationMessage lines start with a decimal digit (ASCII 48–57),
+    // so the two namespaces are disjoint — no ambiguity.
+    auto first_byte = static_cast<uint8_t>(line[0]);
+
+    if (first_byte >= 1 && first_byte <= 4) {
+        std::string payload = line.substr(1);
+
+        switch (static_cast<RaftMessageType>(first_byte)) {
+
+        case RaftMessageType::REQUEST_VOTE: {
             try {
-                ReplicationMessage msg = ReplicationMessage::deserialize(line);
-                handleReplication(msg);
-
-                const char *ack = "+OK\n";
-                send(client_fd, ack, strlen(ack), 0);
-
+                RequestVoteArgs args = RequestVoteArgs::deserialize(payload);
+                RequestVoteReply reply = request_vote_handler_
+                                            ? request_vote_handler_(args)
+                                            : RequestVoteReply{current_term_.load(), false};
+                std::string resp = frameRaftMessage(RaftMessageType::REQUEST_VOTE_REPLY, reply.serialize()) + "\n";
+                send(client_fd, resp.c_str(), resp.size(), 0);
             } catch (const std::exception &e) {
-                std::cerr << "[Follower] Failed to parse message: " << e.what() << std::endl;
+                std::cerr << "[Follower] RequestVote parse error: " << e.what() << std::endl;
             }
+            break;
+        }
+
+        case RaftMessageType::APPEND_ENTRIES: {
+            try {
+                AppendEntriesArgs args = AppendEntriesArgs::deserialize(payload);
+                AppendEntriesReply reply = append_entries_handler_
+                                               ? append_entries_handler_(args)
+                                               : AppendEntriesReply{current_term_.load(), false, 0, 0};
+                std::string resp = frameRaftMessage(RaftMessageType::APPEND_ENTRIES_REPLY, reply.serialize()) + "\n";
+                send(client_fd, resp.c_str(), resp.size(), 0);
+            } catch (const std::exception &e) {
+                std::cerr << "[Follower] AppendEntries parse error: " << e.what() << std::endl;
+            }
+            break;
+        }
+
+        default:
+            std::cerr << "[Follower] Unexpected inbound Raft reply type: " << static_cast<int>(first_byte) << std::endl;
+            break;
+        }
+
+    } else {
+        // Legacy path: ReplicationMessage (plain text, no type prefix).
+        try {
+            ReplicationMessage msg = ReplicationMessage::deserialize(line);
+            handleReplication(msg);
+            const char *ack = "+OK\n";
+            send(client_fd, ack, strlen(ack), 0);
+        } catch (const std::exception &e) {
+            std::cerr << "[Follower] Failed to parse ReplicationMessage: " << e.what() << std::endl;
         }
     }
 }
@@ -139,6 +188,14 @@ void Follower::handleReplication(const ReplicationMessage &msg) {
 
 void Follower::setApplyCallback(ApplyCallback cb) {
     apply_callback_ = cb;
+}
+
+void Follower::setRequestVoteHandler(RequestVoteHandler h) {
+    request_vote_handler_ = std::move(h);
+}
+
+void Follower::setAppendEntriesHandler(AppendEntriesHandler h) {
+    append_entries_handler_ = std::move(h);
 }
 
 void Follower::applyLoop() {

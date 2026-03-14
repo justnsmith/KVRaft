@@ -9,6 +9,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(DISTRIBUTED_SOURCES
     replication/log_entry.cpp
     replication/log_shipper.cpp
+    replication/raft_rpc.cpp
     replication/leader.cpp
     replication/follower.cpp
     failure/heartbeat.cpp
