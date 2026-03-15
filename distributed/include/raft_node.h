@@ -86,6 +86,7 @@ class RaftNode {
 
     static constexpr int kElectionTimeoutMinMs = 150;
     static constexpr int kElectionTimeoutMaxMs = 300;
+    static constexpr int kHeartbeatIntervalMs  = 50;
 
     // --- inbound listener --------------------------------------------------
     std::thread listener_thread_;
@@ -112,6 +113,10 @@ class RaftNode {
     // Transition to follower, updating term if needed.  Caller must hold
     // raft_mutex_.
     void becomeFollowerLocked(uint64_t term);
+
+    // Send empty AppendEntries (heartbeats) to all peers in parallel.
+    // Handles step-down if any peer replies with a higher term.
+    void sendHeartbeats();
 
     // Persist current_term and voted_for to disk.  Caller must hold raft_mutex_.
     void persistStateLocked();

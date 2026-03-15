@@ -141,10 +141,11 @@ void RaftNode::electionTimerLoop() {
             current_role = role_;
         }
 
-        // Leaders don't need an election timeout — they send heartbeats instead.
+        // Leaders send periodic heartbeats instead of watching an election timer.
         if (current_role == NodeRole::LEADER) {
+            sendHeartbeats();
             std::unique_lock<std::mutex> lk(election_cv_mutex_);
-            election_cv_.wait_for(lk, std::chrono::milliseconds(kElectionTimeoutMinMs),
+            election_cv_.wait_for(lk, std::chrono::milliseconds(kHeartbeatIntervalMs),
                                   [this] { return shutdown_.load(); });
             continue;
         }
@@ -250,15 +251,15 @@ void RaftNode::startElection() {
         }
 
         if (votes_received >= majority) {
-            // Won the election!
+            // Won the election — transition to LEADER.
             role_ = NodeRole::LEADER;
 
             // Initialise leader volatile state (Raft §5.3).
+            // nextIndex[peer] = last log index + 1 (optimistic).
+            // matchIndex[peer] = 0 (nothing confirmed yet).
             uint64_t last_log_index = log_.empty() ? 0 : log_.back().index;
             leader_state_ = {};
             for (const auto &peer : config_.peers) {
-                // Peer port serves as a proxy id during bootstrap; use index
-                // ordering for now (proper peer ids come with Phase 7).
                 leader_state_.next_index[peer.port]  = last_log_index + 1;
                 leader_state_.match_index[peer.port] = 0;
             }
@@ -267,9 +268,6 @@ void RaftNode::startElection() {
                       << persistent_state_.current_term
                       << " (" << votes_received << "/" << (peer_count + 1) << " votes)"
                       << std::endl;
-
-            // TODO (Phase 4): send initial empty AppendEntries (heartbeat) to
-            // all peers to establish authority and prevent new elections.
         } else {
             std::cout << "[RaftNode " << config_.node_id << "] Election for term "
                       << new_term << " inconclusive ("
@@ -278,8 +276,17 @@ void RaftNode::startElection() {
             // Election timer will fire again with a fresh random timeout
             // (already reset above), triggering a new election if no leader
             // emerges in the meantime.
+            return;
         }
     }
+
+    // Send initial heartbeats immediately (outside the lock) to establish
+    // authority and prevent other nodes from starting elections.
+    sendHeartbeats();
+
+    // Wake the election timer thread so it switches to the leader heartbeat
+    // cadence instead of waiting for a stale election deadline.
+    election_cv_.notify_all();
 }
 
 RequestVoteArgs RaftNode::buildRequestVoteArgsLocked() const {
@@ -310,6 +317,53 @@ void RaftNode::becomeFollowerLocked(uint64_t term) {
 
 void RaftNode::persistStateLocked() {
     persistence_.save(persistent_state_);
+}
+
+void RaftNode::sendHeartbeats() {
+    // Build the heartbeat (empty AppendEntries) under lock.
+    AppendEntriesArgs heartbeat;
+    {
+        std::lock_guard<std::mutex> lk(raft_mutex_);
+        if (role_ != NodeRole::LEADER) return;
+
+        uint64_t last_log_index = log_.empty() ? 0 : log_.back().index;
+        uint64_t last_log_term  = log_.empty() ? 0 : log_.back().term;
+
+        heartbeat.term            = persistent_state_.current_term;
+        heartbeat.leader_id       = config_.node_id;
+        heartbeat.prev_log_index  = last_log_index;
+        heartbeat.prev_log_term   = last_log_term;
+        heartbeat.leader_commit   = volatile_state_.commit_index;
+        // entries is empty — this is a heartbeat.
+    }
+
+    // Send to all peers in parallel.
+    size_t peer_count = rpc_.peerCount();
+    std::vector<std::thread> threads;
+    std::vector<std::optional<AppendEntriesReply>> replies(peer_count);
+
+    for (size_t i = 0; i < peer_count; ++i) {
+        threads.emplace_back([this, i, &heartbeat, &replies] {
+            replies[i] = rpc_.sendAppendEntries(i, heartbeat);
+        });
+    }
+
+    for (auto &t : threads) {
+        t.join();
+    }
+
+    // Check replies — step down if any peer has a higher term.
+    {
+        std::lock_guard<std::mutex> lk(raft_mutex_);
+        if (role_ != NodeRole::LEADER) return;
+
+        for (size_t i = 0; i < peer_count; ++i) {
+            if (replies[i] && replies[i]->term > persistent_state_.current_term) {
+                becomeFollowerLocked(replies[i]->term);
+                return;
+            }
+        }
+    }
 }
 
 // ── inbound RPC handlers ────────────────────────────────────────────────────
@@ -343,29 +397,50 @@ AppendEntriesReply RaftNode::handleAppendEntries(const AppendEntriesArgs &args) 
 RequestVoteReply RaftNode::handleRequestVote(const RequestVoteArgs &args) {
     std::lock_guard<std::mutex> lk(raft_mutex_);
 
-    // TODO (Phase 3.2): full vote grant logic with log up-to-date check.
-    // Stub: grant vote if term is current and we haven't voted yet this term.
-
+    // Raft §5.1: If the candidate's term is newer, step down unconditionally.
     if (args.term > persistent_state_.current_term) {
         becomeFollowerLocked(args.term);
     }
 
+    // Raft §5.1: Reject if the candidate's term is stale.
     if (args.term < persistent_state_.current_term) {
         return {persistent_state_.current_term, false};
     }
 
+    // Raft §5.2: Grant vote only if we haven't already voted for someone
+    // else in this term.
     bool can_vote = (persistent_state_.voted_for == -1
                      || persistent_state_.voted_for == static_cast<int32_t>(args.candidate_id));
-
-    if (can_vote) {
-        persistent_state_.voted_for = static_cast<int32_t>(args.candidate_id);
-        persistStateLocked();
-        resetElectionDeadlineLocked();
-        election_cv_.notify_all();
-        return {persistent_state_.current_term, true};
+    if (!can_vote) {
+        return {persistent_state_.current_term, false};
     }
 
-    return {persistent_state_.current_term, false};
+    // Raft §5.4 Safety: the candidate's log must be at least as up-to-date
+    // as ours.  "Up-to-date" is defined as:
+    //   1. Higher last log term wins, OR
+    //   2. Same last log term → higher last log index wins.
+    uint64_t my_last_log_term  = log_.empty() ? 0 : log_.back().term;
+    uint64_t my_last_log_index = log_.empty() ? 0 : log_.back().index;
+
+    bool candidate_log_ok =
+        (args.last_log_term > my_last_log_term)
+        || (args.last_log_term == my_last_log_term
+            && args.last_log_index >= my_last_log_index);
+
+    if (!candidate_log_ok) {
+        return {persistent_state_.current_term, false};
+    }
+
+    // All checks passed — grant the vote.
+    persistent_state_.voted_for = static_cast<int32_t>(args.candidate_id);
+    persistStateLocked();
+
+    // Reset election timer: granting a vote means we trust the candidate
+    // to become leader, so we shouldn't start our own election.
+    resetElectionDeadlineLocked();
+    election_cv_.notify_all();
+
+    return {persistent_state_.current_term, true};
 }
 
 // ── inbound listener (mirrors Follower::listenerLoop) ───────────────────────
