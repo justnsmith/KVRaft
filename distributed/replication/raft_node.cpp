@@ -321,47 +321,111 @@ void RaftNode::persistStateLocked() {
 }
 
 void RaftNode::sendHeartbeats() {
-    // Build the heartbeat (empty AppendEntries) under lock.
-    AppendEntriesArgs heartbeat;
     {
         std::lock_guard<std::mutex> lk(raft_mutex_);
         if (role_ != NodeRole::LEADER) return;
-
-        uint64_t last_log_index = log_.empty() ? 0 : log_.back().index;
-        uint64_t last_log_term  = log_.empty() ? 0 : log_.back().term;
-
-        heartbeat.term            = persistent_state_.current_term;
-        heartbeat.leader_id       = config_.node_id;
-        heartbeat.prev_log_index  = last_log_index;
-        heartbeat.prev_log_term   = last_log_term;
-        heartbeat.leader_commit   = volatile_state_.commit_index;
-        // entries is empty — this is a heartbeat.
     }
 
-    // Send to all peers in parallel.
+    // Send a per-peer AppendEntries in parallel.
+    //
+    // Each peer gets args built from its own next_index:
+    //   • Caught-up peer  → empty entries (true heartbeat, prevents election).
+    //   • Laggard peer    → missing entries included (passive log catchup).
+    //
+    // We do at most one round per heartbeat tick (no retry loop).  If a peer
+    // rejects, next_index is backed up by one step and the following tick
+    // retries automatically.
     size_t peer_count = rpc_.peerCount();
     std::vector<std::thread> threads;
     std::vector<std::optional<AppendEntriesReply>> replies(peer_count);
+    std::vector<AppendEntriesArgs> per_peer_args(peer_count);
+    std::vector<uint64_t> last_sent_index(peer_count, 0);
 
-    for (size_t i = 0; i < peer_count; ++i) {
-        threads.emplace_back([this, i, &heartbeat, &replies] {
-            replies[i] = rpc_.sendAppendEntries(i, heartbeat);
-        });
-    }
-
-    for (auto &t : threads) {
-        t.join();
-    }
-
-    // Check replies — step down if any peer has a higher term.
+    // Build per-peer args under lock, then release before the network calls.
     {
         std::lock_guard<std::mutex> lk(raft_mutex_);
         if (role_ != NodeRole::LEADER) return;
 
         for (size_t i = 0; i < peer_count; ++i) {
-            if (replies[i] && replies[i]->term > persistent_state_.current_term) {
+            uint32_t peer_port = config_.peers[i].port;
+            uint64_t next_idx  = leader_state_.next_index[peer_port];
+
+            auto &args        = per_peer_args[i];
+            args.term         = persistent_state_.current_term;
+            args.leader_id    = config_.node_id;
+            args.leader_commit = volatile_state_.commit_index;
+
+            // prev_log_index / prev_log_term from this peer's next_index.
+            if (next_idx > 1) {
+                uint64_t prev_idx = next_idx - 1;
+                auto pit = std::find_if(log_.begin(), log_.end(),
+                                        [prev_idx](const LogEntry &e) { return e.index == prev_idx; });
+                if (pit != log_.end()) {
+                    args.prev_log_index = pit->index;
+                    args.prev_log_term  = pit->term;
+                }
+            }
+
+            // Include any entries the peer hasn't confirmed yet.
+            for (const auto &e : log_) {
+                if (e.index >= next_idx) {
+                    args.entries.push_back(e);
+                }
+            }
+
+            if (!args.entries.empty()) {
+                last_sent_index[i] = args.entries.back().index;
+            }
+        }
+    }
+
+    for (size_t i = 0; i < peer_count; ++i) {
+        threads.emplace_back([this, i, &per_peer_args, &replies] {
+            replies[i] = rpc_.sendAppendEntries(i, per_peer_args[i]);
+        });
+    }
+    for (auto &t : threads) t.join();
+
+    // Process replies under lock.
+    {
+        std::lock_guard<std::mutex> lk(raft_mutex_);
+        if (role_ != NodeRole::LEADER) return;
+
+        for (size_t i = 0; i < peer_count; ++i) {
+            if (!replies[i]) continue;
+
+            // Step down if any peer has a higher term.
+            if (replies[i]->term > persistent_state_.current_term) {
                 becomeFollowerLocked(replies[i]->term);
                 return;
+            }
+
+            uint32_t peer_port = config_.peers[i].port;
+
+            if (replies[i]->success) {
+                if (last_sent_index[i] > 0) {
+                    leader_state_.match_index[peer_port] =
+                        std::max(leader_state_.match_index[peer_port], last_sent_index[i]);
+                    leader_state_.next_index[peer_port] = last_sent_index[i] + 1;
+                }
+            } else {
+                // Single-step fast backup — full retry on the next heartbeat tick.
+                if (replies[i]->conflict_term > 0) {
+                    uint64_t last_idx_of_term = 0;
+                    for (const auto &e : log_) {
+                        if (e.term == replies[i]->conflict_term) last_idx_of_term = e.index;
+                    }
+                    leader_state_.next_index[peer_port] = (last_idx_of_term > 0)
+                        ? last_idx_of_term + 1
+                        : replies[i]->conflict_index;
+                } else if (replies[i]->conflict_index > 0) {
+                    leader_state_.next_index[peer_port] = replies[i]->conflict_index;
+                } else {
+                    if (leader_state_.next_index[peer_port] > 1)
+                        leader_state_.next_index[peer_port]--;
+                }
+                if (leader_state_.next_index[peer_port] < 1)
+                    leader_state_.next_index[peer_port] = 1;
             }
         }
     }
