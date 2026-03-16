@@ -1,4 +1,5 @@
 #include "raft_node.h"
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cstring>
 #include <iostream>
@@ -366,6 +367,180 @@ void RaftNode::sendHeartbeats() {
     }
 }
 
+// ── log replication (leader side) ───────────────────────────────────────────
+
+bool RaftNode::replicate(LogEntry entry) {
+    uint64_t entry_index;
+    uint64_t entry_term;
+
+    // Phase 1: append entry to own log under lock.
+    {
+        std::lock_guard<std::mutex> lk(raft_mutex_);
+        if (role_ != NodeRole::LEADER) return false;
+
+        entry.term  = persistent_state_.current_term;
+        entry.index = log_.empty() ? 1 : log_.back().index + 1;
+        log_.push_back(entry);
+
+        entry_index = entry.index;
+        entry_term  = entry.term;
+    }
+
+    std::cout << "[RaftNode " << config_.node_id << "] Replicating entry index="
+              << entry_index << " term=" << entry_term << std::endl;
+
+    // Phase 2: send AppendEntries to all peers in parallel.
+    // The leader itself counts as one ack (it already appended locally).
+    size_t peer_count = rpc_.peerCount();
+    int majority = static_cast<int>(peer_count + 1) / 2 + 1; // ⌊(N+1)/2⌋ + 1? No: ⌊N/2⌋+1 where N = cluster size = peer_count+1
+    // Cluster size = peer_count + 1 (leader included). Majority = ⌊cluster/2⌋ + 1.
+    majority = static_cast<int>(peer_count + 1) / 2 + 1;
+
+    std::atomic<int> acks{1}; // leader already has the entry
+
+    std::vector<std::thread> threads;
+    threads.reserve(peer_count);
+    for (size_t i = 0; i < peer_count; ++i) {
+        threads.emplace_back([this, i, &acks] {
+            replicateToPeer(i, acks);
+        });
+    }
+    for (auto &t : threads) t.join();
+
+    // Phase 3: commit if majority acked.
+    {
+        std::lock_guard<std::mutex> lk(raft_mutex_);
+
+        // Check we're still leader in the same term.
+        if (role_ != NodeRole::LEADER
+            || persistent_state_.current_term != entry_term) {
+            return false;
+        }
+
+        if (acks.load() < majority) {
+            std::cout << "[RaftNode " << config_.node_id << "] Replication failed: "
+                      << acks.load() << "/" << (peer_count + 1) << " acks" << std::endl;
+            return false;
+        }
+
+        // §5.4.2 Safety: only commit entries from the current term.
+        // (Prior-term entries are committed implicitly when this advances.)
+        if (entry_index > volatile_state_.commit_index) {
+            auto it = std::find_if(log_.begin(), log_.end(),
+                                   [entry_index](const LogEntry &e) { return e.index == entry_index; });
+            if (it != log_.end() && it->term == persistent_state_.current_term) {
+                volatile_state_.commit_index = entry_index;
+                apply_cv_.notify_all();
+
+                std::cout << "[RaftNode " << config_.node_id << "] Committed index="
+                          << entry_index << " (" << acks.load() << "/"
+                          << (peer_count + 1) << " acks)" << std::endl;
+            }
+        }
+
+        return volatile_state_.commit_index >= entry_index;
+    }
+}
+
+void RaftNode::replicateToPeer(size_t peer_idx, std::atomic<int> &acks) {
+    // Retry loop: back up nextIndex on rejection (§5.3 log consistency).
+    for (int attempt = 0; attempt < kMaxReplicateRetries; ++attempt) {
+        AppendEntriesArgs args;
+        uint64_t last_sent_index = 0;
+
+        {
+            std::lock_guard<std::mutex> lk(raft_mutex_);
+            if (role_ != NodeRole::LEADER) return;
+
+            uint32_t peer_port = config_.peers[peer_idx].port;
+            uint64_t next_idx  = leader_state_.next_index[peer_port];
+
+            args.term         = persistent_state_.current_term;
+            args.leader_id    = config_.node_id;
+            args.leader_commit = volatile_state_.commit_index;
+
+            // Populate prev_log_index / prev_log_term.
+            if (next_idx > 1) {
+                uint64_t prev_idx = next_idx - 1;
+                auto pit = std::find_if(log_.begin(), log_.end(),
+                                        [prev_idx](const LogEntry &e) { return e.index == prev_idx; });
+                if (pit != log_.end()) {
+                    args.prev_log_index = pit->index;
+                    args.prev_log_term  = pit->term;
+                }
+                // If we don't have prev_idx in our log (trimmed), leave as 0.
+            }
+
+            // Collect all entries from next_idx onward.
+            for (const auto &e : log_) {
+                if (e.index >= next_idx) {
+                    args.entries.push_back(e);
+                }
+            }
+
+            if (!args.entries.empty()) {
+                last_sent_index = args.entries.back().index;
+            }
+        }
+
+        auto reply = rpc_.sendAppendEntries(peer_idx, args);
+        if (!reply) return; // network error — give up on this peer for this round
+
+        std::lock_guard<std::mutex> lk(raft_mutex_);
+        if (role_ != NodeRole::LEADER) return;
+
+        // Step down if any peer has a higher term.
+        if (reply->term > persistent_state_.current_term) {
+            becomeFollowerLocked(reply->term);
+            return;
+        }
+
+        uint32_t peer_port = config_.peers[peer_idx].port;
+
+        if (reply->success) {
+            if (last_sent_index > 0) {
+                // Advance match_index and next_index for this peer.
+                leader_state_.match_index[peer_port] =
+                    std::max(leader_state_.match_index[peer_port], last_sent_index);
+                leader_state_.next_index[peer_port] = last_sent_index + 1;
+                acks++;
+            }
+            return;
+        }
+
+        // Failure — fast backup using conflict info from the follower (§5.3).
+        if (reply->conflict_term > 0) {
+            // Find the last entry in our log with the conflicting term.
+            uint64_t last_idx_of_term = 0;
+            for (const auto &e : log_) {
+                if (e.term == reply->conflict_term) last_idx_of_term = e.index;
+            }
+            if (last_idx_of_term > 0) {
+                // We have the conflicting term: jump past it.
+                leader_state_.next_index[peer_port] = last_idx_of_term + 1;
+            } else {
+                // We don't have that term: jump to the follower's conflict_index.
+                leader_state_.next_index[peer_port] = reply->conflict_index;
+            }
+        } else if (reply->conflict_index > 0) {
+            leader_state_.next_index[peer_port] = reply->conflict_index;
+        } else {
+            // No conflict hint — decrement one at a time (slow fallback).
+            if (leader_state_.next_index[peer_port] > 1) {
+                leader_state_.next_index[peer_port]--;
+            }
+        }
+
+        // Ensure nextIndex never goes below 1.
+        if (leader_state_.next_index[peer_port] < 1) {
+            leader_state_.next_index[peer_port] = 1;
+        }
+    }
+
+    std::cerr << "[RaftNode " << config_.node_id << "] Peer " << peer_idx
+              << " replication exhausted retries" << std::endl;
+}
+
 // ── inbound RPC handlers ────────────────────────────────────────────────────
 
 AppendEntriesReply RaftNode::handleAppendEntries(const AppendEntriesArgs &args) {
@@ -389,8 +564,66 @@ AppendEntriesReply RaftNode::handleAppendEntries(const AppendEntriesArgs &args) 
     resetElectionDeadlineLocked();
     election_cv_.notify_all();
 
-    // TODO (Phase 4): log consistency check, append entries, advance commit.
-    // For now, accept heartbeats and return success.
+    // §5.3 Log consistency check: verify prev_log_index/prev_log_term.
+    if (args.prev_log_index > 0) {
+        auto it = std::find_if(log_.begin(), log_.end(),
+                               [&](const LogEntry &e) { return e.index == args.prev_log_index; });
+
+        if (it == log_.end()) {
+            // We don't have the expected preceding entry at all.
+            // Report the index just past our last entry so the leader can jump there.
+            uint64_t conflict_index = log_.empty() ? 1 : log_.back().index + 1;
+            return {persistent_state_.current_term, false, conflict_index, 0};
+        }
+
+        if (it->term != args.prev_log_term) {
+            // Term mismatch — fast backup: supply the first index of the conflicting term
+            // so the leader can skip the entire bad term in one shot.
+            uint64_t conflict_term  = it->term;
+            uint64_t conflict_index = it->index;
+            for (auto jt = log_.begin(); jt != it; ++jt) {
+                if (jt->term == conflict_term) {
+                    conflict_index = jt->index;
+                    break;
+                }
+            }
+            log_.erase(it, log_.end());
+            return {persistent_state_.current_term, false, conflict_index, conflict_term};
+        }
+    }
+
+    // §5.3 Merge incoming entries into the local log.
+    // Walk entries in order; on a term conflict, truncate and bulk-append the rest.
+    for (size_t i = 0; i < args.entries.size(); ++i) {
+        const auto &new_entry = args.entries[i];
+        auto it = std::find_if(log_.begin(), log_.end(),
+                               [&](const LogEntry &e) { return e.index == new_entry.index; });
+        if (it != log_.end()) {
+            if (it->term != new_entry.term) {
+                // Conflict: truncate from here and append all remaining new entries.
+                log_.erase(it, log_.end());
+                for (size_t j = i; j < args.entries.size(); ++j) {
+                    log_.push_back(args.entries[j]);
+                }
+                break;
+            }
+            // Same index and term — already have this entry, keep scanning.
+        } else {
+            // Gap reached: append this entry and all that follow.
+            for (size_t j = i; j < args.entries.size(); ++j) {
+                log_.push_back(args.entries[j]);
+            }
+            break;
+        }
+    }
+
+    // §5.3 Advance commit index if the leader has committed further than us.
+    if (args.leader_commit > volatile_state_.commit_index) {
+        uint64_t last_new_index = log_.empty() ? 0 : log_.back().index;
+        volatile_state_.commit_index = std::min(args.leader_commit, last_new_index);
+        apply_cv_.notify_all();
+    }
+
     return {persistent_state_.current_term, true, 0, 0};
 }
 

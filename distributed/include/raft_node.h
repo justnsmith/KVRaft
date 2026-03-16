@@ -46,6 +46,12 @@ class RaftNode {
 
     void setApplyCallback(ApplyCallback cb);
 
+    // Append entry to the leader's log and replicate to a majority of peers.
+    // Blocks until a quorum acks or replication fails (stepped down, network).
+    // Returns true when the entry is committed (commit_index advanced to
+    // entry.index).  Must only be called on a LEADER node.
+    bool replicate(LogEntry entry);
+
     // Called by the inbound RPC listener when an AppendEntries arrives.
     // Resets the election timer so the node stays a follower.
     AppendEntriesReply handleAppendEntries(const AppendEntriesArgs &args);
@@ -84,9 +90,10 @@ class RaftNode {
 
     std::mt19937 rng_;
 
-    static constexpr int kElectionTimeoutMinMs = 150;
-    static constexpr int kElectionTimeoutMaxMs = 300;
-    static constexpr int kHeartbeatIntervalMs  = 50;
+    static constexpr int kElectionTimeoutMinMs  = 150;
+    static constexpr int kElectionTimeoutMaxMs  = 300;
+    static constexpr int kHeartbeatIntervalMs   = 50;
+    static constexpr int kMaxReplicateRetries   = 10;
 
     // --- inbound listener --------------------------------------------------
     std::thread listener_thread_;
@@ -131,6 +138,11 @@ class RaftNode {
 
     // Build RequestVoteArgs from current state.  Caller must hold raft_mutex_.
     RequestVoteArgs buildRequestVoteArgsLocked() const;
+
+    // Replicate to a single peer, retrying with backed-up nextIndex on conflict.
+    // Increments acks (atomic) when the peer confirms the entry.
+    // Must be called without raft_mutex_ held.
+    void replicateToPeer(size_t peer_idx, std::atomic<int> &acks);
 };
 
 } // namespace distributed
