@@ -71,18 +71,20 @@ RaftNode.replicate()
 ### Read Path (stale mode)
 
 ```
-Client GET
+Client GET / SCAN
     │
     ▼
 TcpServer.executeCommand()
-    ├── LRU cache (hot path)
+    ├── (GET)  LRU cache (hot path)
     ├── Active MemTable
     ├── Immutable MemTable (if flush in progress)
     └── SSTables via VersionManager
-            └── Bloom filter → binary search → disk read
+            └── Bloom filter → sparse index → disk read (pread, lock-free)
+
+SCAN merges results from all layers by sequence number and filters tombstones.
 ```
 
-For **linearizable** reads the node first sends a heartbeat round to all peers to confirm it is still the leader, then serves from the local engine.
+For **linearizable** reads and scans the node first sends a heartbeat round to all peers to confirm it is still the leader, then serves from the local engine.
 
 ### Raft State Machine
 
@@ -418,6 +420,20 @@ Write throughput is bounded by the single writer thread. Read throughput scales 
 ./build/distributed/kv_distributed_tests
 ```
 
+**Engine test suites (146 tests total):**
+
+| Suite | What's covered |
+|-------|----------------|
+| `test_engine` | PUT/GET/DELETE, sequence numbers, WAL recovery, flush, compaction, bloom filter, persistence |
+| `test_memtable` | Put, update, delete, clear, snapshot, size calculation |
+| `test_sstable` | Flush, point lookup, key range, bloom filter, iterator, move semantics |
+| `test_scan` | Range scan across MemTable, SSTable, and engine; tombstone filtering; multi-level merge |
+| `test_wal` | Append, replay, corruption handling, empty log |
+| `test_bloom_filter` | False positive rate, serialization, capacity scaling |
+| `test_lru_cache` | Eviction order, invalidation, thread safety |
+| `test_table_version` | Version copy-on-write, SSTable add/remove, VersionManager |
+| `test_write_queue` | MPSC ordering, batch pop, shutdown, multi-producer concurrency |
+
 **Raft test suites (23 tests total):**
 
 | Suite | Tests | What's covered |
@@ -456,7 +472,7 @@ distributed-kv-storage/
 ├── engine/                  # C++ LSM-tree storage engine
 │   ├── include/             # Public headers
 │   ├── src/                 # Engine, MemTable, SSTable, WAL, LRU cache, write queue
-│   ├── tests/               # Unit tests (MemTable, SSTable, WAL, engine, LRU, bloom filter)
+│   ├── tests/               # Unit tests (MemTable, SSTable, WAL, engine, LRU, bloom filter, range scans)
 │   └── benchmarks/          # Multithreaded throughput benchmarks
 │
 ├── distributed/             # Raft consensus library
