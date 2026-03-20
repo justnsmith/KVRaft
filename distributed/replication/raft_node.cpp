@@ -831,8 +831,15 @@ void RaftNode::listenerLoop() {
             continue;
         }
 
-        handleConnection(peer_fd);
-        close(peer_fd);
+        // Spawn one thread per peer connection so that slow or concurrent
+        // peers do not block each other.  A single-threaded accept+handle
+        // loop causes a livelock: while the listener is blocked reading from
+        // peer A, peer B cannot deliver heartbeats or votes, so its election
+        // timer fires and the cluster never stabilises.
+        std::thread([this, peer_fd] {
+            handleConnection(peer_fd);
+            close(peer_fd);
+        }).detach();
     }
 }
 
