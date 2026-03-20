@@ -1,503 +1,464 @@
-# LSM-Based Distributed Key-Value Store
+# Distributed Key-Value Store
 
-A high-performance, distributed key-value storage system with LSM-tree architecture, write-ahead logging, and leader-follower replication. Built from scratch in C++ and Go, deployable to AWS EC2.
+A distributed key-value storage engine built from scratch in C++ and Go. Uses an LSM-tree for storage and the Raft consensus algorithm for leader election and log replication across a 3-node cluster.
 
-[![C++ CI](https://github.com/justnsmith/kv-store/workflows/C%++%20&%20Go%20CI/badge.svg)](https://github.com/justnsmith/kv-store/actions)
+[![CI](https://github.com/justnsmith/distributed-kv-storage/actions/workflows/ci.yml/badge.svg)](https://github.com/justnsmith/distributed-kv-storage/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 ## Table of Contents
 
 - [Features](#features)
+- [Architecture](#architecture)
 - [Quick Start](#quick-start)
-- [Local Development](#local-development)
+- [Running a Cluster](#running-a-cluster)
 - [Docker Deployment](#docker-deployment)
-- [AWS Deployment](#aws-deployment)
-- [Usage](#usage)
-- [Design Decisions](#design-decisions)
+- [Configuration](#configuration)
+- [Wire Protocol](#wire-protocol)
+- [Design](#design)
 - [Performance](#performance)
 - [Testing](#testing)
 - [Project Structure](#project-structure)
-- [Known Limitations](#known-limitations)
+
+---
 
 ## Features
 
 ### Storage Engine
-- **LSM-Tree Architecture** with multi-level compaction
-- **Write-Ahead Log (WAL)** with background fsync for durability
-- **In-memory MemTable** with automatic flushing to disk
-- **SSTable** files with bloom filters for fast lookups
-- **LRU Cache** for hot data with configurable size
-- **Async Write Queue** for non-blocking operations
+- **LSM-Tree** with multi-level compaction (L0 → L3)
+- **Write-Ahead Log (WAL)** with CRC32 checksums and background fsync
+- **MemTable** with automatic flush to SSTable at 8 MB
+- **Bloom filters** (1% FPR) to skip irrelevant SSTable reads
+- **Sharded LRU cache** (16 shards, `std::shared_mutex`) for concurrent reads
+- **MPSC write queue** with batch processing and future-based back-pressure
 
-### Distributed System
-- **Leader-Follower Replication** with log shipping
-- **3-Node Cluster** with automatic failover detection
-- **Strong Consistency** via log sequence numbers
-- **Write Rejection** on followers (leader-only writes)
+### Distributed Consensus (Raft)
+- **Leader election** with randomized timeouts (150–300 ms election, 50 ms heartbeat)
+- **Log replication** with majority-quorum commit (writes blocked until majority acks)
+- **Fast log conflict resolution** — followers report conflict term/index so the leader skips an entire bad term in one RPC round rather than one entry at a time
+- **Persistent Raft state** — term and votedFor survive restarts; peer list auto-saved after each election so nodes can rejoin without manual config
+- **Stale and linearizable reads** — configurable per-node; linearizable reads send a heartbeat round before serving to confirm the node is still leader
+- **Client redirect** — writes or linearizable reads sent to a follower receive `-ERR NOT_LEADER host:port` so the client can retry directly against the leader
 
-### Networking & Operations
-- **Multi-threaded TCP Server** with thread pool
-- **Custom Protocol** with efficient serialization
+### Networking
+- **Multi-threaded TCP server** with configurable thread pool
+- **Raft RPC listener** spawns a detached thread per peer connection (avoids livelock)
 - **Go CLI** for human-friendly interaction
-- **Docker Support** with multi-stage builds
-- **Terraform IaC** for AWS deployment
+
+---
+
+## Architecture
 
 ### Write Path
-1. Client sends PUT/DELETE to leader
-2. Leader appends to WAL (durability)
-3. Leader inserts into MemTable (memory)
-4. Leader replicates log entry to followers
-5. Followers ACK receipt
-6. Leader commits and responds to client
-7. Background: MemTable flush → SSTable
-8. Background: Compaction merges SSTables
 
-### Read Path
-1. Client sends GET to any node
-2. Check LRU cache (fast path)
-3. Check MemTable (memory)
-4. Check immutable MemTable (if flushing)
-5. Check SSTables with bloom filters
-6. Return value or NOT_FOUND
+```
+Client PUT/DELETE
+    │
+    ▼
+TcpServer.executeCommand()
+    │  (non-leader → -ERR NOT_LEADER host:port)
+    ▼
+RaftNode.replicate()
+    ├── Append entry to leader log
+    ├── Send AppendEntries to all peers in parallel (one thread per peer)
+    │       └── Retry with backed-up nextIndex on conflict
+    ├── Wait for majority acks
+    ├── Advance commitIndex
+    └── Notify apply thread
+            └── apply_callback_ → StorageEngine.put() / del()
+```
+
+### Read Path (stale mode)
+
+```
+Client GET
+    │
+    ▼
+TcpServer.executeCommand()
+    ├── LRU cache (hot path)
+    ├── Active MemTable
+    ├── Immutable MemTable (if flush in progress)
+    └── SSTables via VersionManager
+            └── Bloom filter → binary search → disk read
+```
+
+For **linearizable** reads the node first sends a heartbeat round to all peers to confirm it is still the leader, then serves from the local engine.
+
+### Raft State Machine
+
+```
+          election timeout
+FOLLOWER ─────────────────► CANDIDATE ──► (wins majority) ──► LEADER
+    ▲                            │                                │
+    │    higher term seen        │    higher term seen            │
+    └────────────────────────────┘────────────────────────────────┘
+```
+
+---
 
 ## Quick Start
 
 ### Prerequisites
-- **C++ Compiler**: g++ or clang with C++17 support
-- **CMake**: 3.10 or higher
-- **Go**: 1.23+ (for CLI)
-- **Docker**: 20.10+ (optional, for containers)
-- **Terraform**: 1.0+ (optional, for AWS deployment)
 
-### Build Everything
+| Tool | Version |
+|------|---------|
+| C++ compiler (g++ or clang++) | C++20 support required |
+| CMake | 3.20+ |
+| Go | 1.23+ |
+| Docker + Docker Compose | 20.10+ (optional) |
+
+### Build
 
 ```bash
-# Clone the repository
-git clone https://github.com/justnsmith/kv-store.git
-cd kv-store
+git clone https://github.com/justnsmith/distributed-kv-storage.git
+cd distributed-kv-storage
 
-# Build all components
+# Build everything (engine, distributed library, server, CLI)
 ./scripts/build.sh all Release
 
 # Run tests
 ./scripts/test.sh
-
-# Run the server
-./build/server/kv_server -f server/server1.yaml
 ```
 
-### Quick Test
+### Single-node (standalone) mode
 
 ```bash
-# In another terminal, use the CLI
-./build/cli/kvstore-cli set mykey myvalue
-./build/cli/kvstore-cli get mykey
-./build/cli/kvstore-cli del mykey
+./build/server/kv_server --port 9000 --data build/data
 ```
 
-## Local Development
+No `--node-id` or `--repl-port` means no Raft — the server applies writes directly.
 
-### Building Individual Components
+---
+
+## Running a Cluster
+
+Start all three nodes in separate terminals:
 
 ```bash
-# Build only the engine
-./scripts/build.sh engine
-
-# Build only the server
-./scripts/build.sh server
-
-# Build only the CLI
-./scripts/build.sh cli
-
-# Build with debug symbols
-./scripts/build.sh all Debug
+./build/server/kv_server -f server/server1.yaml   # node 1, client :9000, replication :9100
+./build/server/kv_server -f server/server2.yaml   # node 2, client :9001, replication :9101
+./build/server/kv_server -f server/server3.yaml   # node 3, client :9002, replication :9102
 ```
 
-### Running the Server
+Within ~300 ms one node will win the election and become leader. You can check which one:
 
 ```bash
-# Run with default config
-./build/server/kv_server
-
-# Run with custom config
-./build/server/kv_server -f server/server1.yaml
-
-# Command line options
-./build/server/kv_server --help
+echo "STATUS" | nc localhost 9000
+echo "STATUS" | nc localhost 9001
+echo "STATUS" | nc localhost 9002
 ```
 
-### Using the CLI
+Write to the leader, read from any node:
 
 ```bash
-# Connect to default server (localhost:9000)
-./build/cli/kvstore-cli ping
+# Write (must go to the leader; followers return NOT_LEADER)
+echo "PUT hello world" | nc localhost 9001
 
-# Connect to remote server
-./build/cli/kvstore-cli --host 192.168.1.100 --port 9000 get mykey
-
-# Set a value
-./build/cli/kvstore-cli set key1 value1
-
-# Get a value
-./build/cli/kvstore-cli get key1
-
-# Delete a value
-./build/cli/kvstore-cli del key1
-
-# Check server status
-./build/cli/kvstore-cli status
-
-# Configure default host/port
-./build/cli/kvstore-cli config set host 192.168.1.100
-./build/cli/kvstore-cli config set port 9000
+# Read from any node (stale reads served locally)
+echo "GET hello" | nc localhost 9000
+echo "GET hello" | nc localhost 9002
 ```
 
-### Running Tests
-
-```bash
-# Run all tests
-./scripts/test.sh
-
-# Run specific test suite
-./build/engine/engine_tests
-
-# Run with valgrind (memory leak detection)
-./scripts/run.sh tests --valgrind
-
-# Run benchmarks
-./scripts/run.sh benchmark --benchmark write_throughput
-./scripts/run.sh benchmark --benchmark read_latency
-./scripts/run.sh benchmark --benchmark compaction
-```
+---
 
 ## Docker Deployment
 
-### Local 3-Node Cluster
+The Docker setup runs a 3-node cluster with a dedicated bridge network so nodes resolve each other by hostname.
 
 ```bash
-# Build Docker images
-./scripts/run.sh docker:build
+# Build images
+./scripts/docker-build.sh
 
-# Start the cluster
-./scripts/run.sh docker:up
+# Start cluster
+./scripts/docker-up.sh
 
-# View logs
-./scripts/run.sh docker:logs
+# Tail logs from all nodes
+./scripts/docker-logs.sh
 
-# Stop the cluster
-./scripts/run.sh docker:down
+# Stop and remove containers
+./scripts/docker-down.sh
 ```
 
-The cluster will be available at:
-- **Leader**: http://localhost:9000
-- **Follower 1**: http://localhost:9001
-- **Follower 2**: http://localhost:9002
+Node ports on the host:
 
-### Test Replication
+| Node | Client port | Replication port |
+|------|------------|-----------------|
+| kv-node-1 | 9000 | 9100 |
+| kv-node-2 | 9001 | 9101 |
+| kv-node-3 | 9002 | 9102 |
+
+Test after the cluster forms a leader (~10 s):
 
 ```bash
-# Write to leader
-echo "PUT test value" | nc localhost 9000
+# Find the leader
+for p in 9000 9001 9002; do echo "=== :$p ==="; echo "STATUS" | nc -w1 localhost $p; done
 
-# Read from followers
-echo "GET test" | nc localhost 9001
-echo "GET test" | nc localhost 9002
+# Write to leader (e.g. port 9001)
+echo "PUT foo bar" | nc -w1 localhost 9001
+
+# Read from a follower
+echo "GET foo" | nc -w1 localhost 9000
 ```
 
-## AWS Deployment
+---
 
-### Prerequisites
+## Configuration
 
-1. **AWS Account** with appropriate permissions
-2. **AWS CLI** configured with credentials
-3. **SSH Key** generated for EC2 access
-
-### Setup
-
-```bash
-# Generate SSH key
-ssh-keygen -t ed25519 -f ~/.ssh/kv-store -C "kv-store"
-
-# Configure AWS credentials
-aws configure
-
-# Create Terraform variables
-cd terraform
-cp terraform.tfvars.example terraform.tfvars
-# Edit terraform.tfvars with your settings
-```
-
-### Deploy to AWS
-
-```bash
-# Initialize Terraform
-./scripts/deploy.sh init
-
-# Preview deployment
-./scripts/deploy.sh plan
-
-# Deploy cluster (creates 3 EC2 instances)
-./scripts/deploy.sh apply
-
-# Wait ~5 minutes for initialization
-```
-
-### Access Your Cluster
-
-```bash
-# SSH to nodes
-./scripts/deploy.sh ssh leader
-./scripts/deploy.sh ssh follower1
-./scripts/deploy.sh ssh follower2
-
-# View logs
-./scripts/deploy.sh logs leader
-
-# Check cluster status
-./scripts/deploy.sh status
-```
-
-### Test Your AWS Cluster
-
-```bash
-# Get leader IP
-LEADER_IP=$(cd terraform && terraform output -raw leader_public_ip)
-
-# Test operations
-echo "PING" | nc $LEADER_IP 9000
-echo "PUT mykey myvalue" | nc $LEADER_IP 9000
-echo "GET mykey" | nc $LEADER_IP 9000
-
-# Or use the CLI
-./build/cli/kvstore-cli --host $LEADER_IP --port 9000 set test value123
-./build/cli/kvstore-cli --host $LEADER_IP --port 9000 get test
-```
-
-### Cleanup
-
-```bash
-# Destroy all AWS resources
-./scripts/deploy.sh destroy
-```
-
-**Important**: Always destroy resources when done to avoid AWS charges!
-
-## Usage
-
-### Server Configuration
-
-Edit `server/server1.yaml`:
+Each node reads a YAML file. CLI flags override any file setting.
 
 ```yaml
 node:
-  id: 1
-  role: "leader"  # or "follower"
+  id: 1                        # Unique node ID in the cluster
+
 server:
-  host: "0.0.0.0"
-  port: 9000
-  threads: 4
+  host: "127.0.0.1"            # Bind address (use 0.0.0.0 in Docker)
+  port: 9000                   # Client-facing TCP port
+  threads: 4                   # Worker thread pool size
+
 replication:
-  port: 9100
+  port: 9100                   # Raft RPC listener port
+  read_consistency: "stale"    # "stale" or "linearizable"
+
 peers:
-  - host: "10.0.1.11"
-    port: 9101
-  - host: "10.0.1.12"
-    port: 9102
+  - node_id: 2
+    host: "127.0.0.1"
+    replication_port: 9101
+    client_port: 9001
+  - node_id: 3
+    host: "127.0.0.1"
+    replication_port: 9102
+    client_port: 9002
+
 storage:
-  data_dir: "/app/data"
-  cache_size: 1000
-logging:
-  level: "info"
+  data_dir: "build/data1"      # Persisted data and WAL
+  cache_size: 1000             # LRU cache capacity (number of entries)
 ```
 
-### Protocol
-
-The server uses a simple text-based protocol:
+### CLI flags (override config file)
 
 ```
-PUT <key> <value>    # Set a key-value pair
-GET <key>            # Retrieve a value
-DELETE <key>         # Delete a key
-PING                 # Health check
-STATUS               # Server statistics
-QUIT                 # Close connection
+-f, --config FILE    Config file path (default: server.yaml)
+-p, --port PORT      Client-facing port
+-h, --host HOST      Bind address
+-t, --threads NUM    Thread pool size
+-c, --cache SIZE     LRU cache size
+-d, --data DIR       Data directory
+    --node-id ID     Raft node ID
+    --repl-port PORT Raft replication port
 ```
 
-### Example Session
+### Read consistency
 
-```bash
-$ telnet localhost 9000
-> PUT hello world
-+OK
-> GET hello
-world
-> DELETE hello
-+OK
-> GET hello
--NOT_FOUND
-> STATUS
-Node ID: 1
+| Mode | Behaviour | Use when |
+|------|-----------|----------|
+| `stale` | Serve from local engine immediately | Reads on any node, highest throughput |
+| `linearizable` | Leader sends heartbeat round before serving | Reads that must see the latest committed value |
+
+---
+
+## Wire Protocol
+
+The server speaks a simple newline-terminated text protocol over TCP.
+
+### Commands
+
+```
+PING                  Health check
+PUT <key> <value>     Store a key-value pair (leader only)
+GET <key>             Retrieve a value
+DELETE <key>          Remove a key (leader only)
+STATUS                Node information
+QUIT                  Close the connection
+```
+
+### Responses
+
+```
++OK KV-Storage-Engine ready     Connection banner (sent on connect)
++OK PONG                        Response to PING
++OK STORED                      PUT succeeded and committed
++OK DELETED                     DELETE succeeded and committed
++VALUE <value>                  GET found the key
+-NOT_FOUND                      Key does not exist
+-ERR NOT_LEADER host:port       This node is not the leader; retry at host:port
+-ERR REPLICATION_FAILED         Write could not reach a majority of peers
+-ERR UNKNOWN_COMMAND            Unrecognised command
+```
+
+### Example session
+
+```
+$ nc localhost 9001
++OK KV-Storage-Engine ready
+PUT city london
++OK STORED
+GET city
++VALUE london
+STATUS
++VALUE Node ID: 2
 Role: LEADER
-Term: 0
-Commit Index: 5
+Term: 1
+Last Applied: 1
 Active Connections: 1
-> QUIT
-+OK
+DELETE city
++OK DELETED
+GET city
+-NOT_FOUND
+QUIT
++OK BYE
 ```
 
-## Design Decisions
+### Non-leader redirect
 
-### Why C++ for the Storage Engine?
+```
+$ nc localhost 9000      # this node is a follower
++OK KV-Storage-Engine ready
+PUT city london
+-ERR NOT_LEADER 127.0.0.1:9001
+```
 
-- **Performance**: Direct memory management and zero-cost abstractions
-- **Control**: Fine-grained control over memory layout and I/O
-- **Industry Standard**: Most production databases (RocksDB, LevelDB) use C++
-- **Learning**: Deep understanding of low-level systems programming
+---
 
-### Why Go for the CLI?
+## Design
 
-- **Rapid Development**: Fast iteration on user-facing features
-- **Cross-Platform**: Easy compilation for multiple OS/architectures
-- **Standard Library**: Built-in HTTP, JSON, and networking support
-- **Separation of Concerns**: Keep client logic separate from engine
+### Why LSM-tree?
 
-### Write-Ahead Log Design
+Write-heavy workloads benefit from sequential disk writes. Random in-place updates on spinning disks or even SSDs cause significant write amplification. LSM-trees convert random writes into sequential SSTable files, then merge them in the background.
 
-- **Group Commit**: Batches writes for efficiency
-- **Background Sync**: fsync() in separate thread (10ms interval)
-- **Checksums**: CRC32 for corruption detection
-- **Sequential Writes**: Optimal for HDD/SSD performance
+### Why Raft?
 
-### Compaction Strategy
+Raft was chosen over Paxos for its understandability and clear separation of leader election, log replication, and safety properties. The implementation follows the extended Raft paper closely:
 
-- **Level 0**: Size-based (4 SSTables trigger compaction)
-- **Level 1+**: Size-tiered with 10x growth per level
-- **Background Thread**: Never blocks client operations
-- **Bloom Filters**: Skip SSTables that definitely don't contain key
+- **§5.2** — Leader election: randomized timeouts, majority vote
+- **§5.3** — Log replication: AppendEntries consistency check on prev_log_index/term
+- **§5.4** — Safety: votes denied to candidates whose log is behind; only current-term entries committed by counting
+- **Fast backup** — conflict_index/conflict_term fields let the leader skip an entire conflicting term on rejection
+
+### Concurrency
+
+| Subsystem | Model |
+|-----------|-------|
+| Write path | Single writer thread (MPSC queue); futures resolve after WAL flush, before memtable flush |
+| Read path | Fully concurrent; sharded LRU (16 shards) with `shared_mutex` allows parallel reads |
+| SSTable reads | `pread()` with a pre-opened fd — no lock needed, multiple threads read same file simultaneously |
+| Raft state | Single `raft_mutex_` serialises all state transitions |
+| Raft RPC | Per-peer fd; concurrent sends to different peers need no extra lock |
+| Raft listener | Detached thread per accepted connection; avoids livelock from blocking accept loop |
+
+---
 
 ## Performance
 
-### Benchmarks (Local Machine)
+Benchmarks run on a MacBook Pro M3, 16 GB RAM, SSD. All numbers are approximate.
 
-**Hardware**: MacBook Pro M3, 16GB RAM, SSD
+| Workload | Threads | Throughput |
+|----------|---------|-----------|
+| Writes | 16 | ~47k ops/sec |
+| Reads (cache sharding) | 4 | ~2.1M ops/sec |
+| Reads (cache sharding) | 16 | ~1.3M ops/sec |
+| Mixed (reads + writes) | 16 | ~164k ops/sec |
 
-```
-Write Throughput:   ~50,000 ops/sec
-Read Latency:       ~50 microseconds (cache hit)
-Read Latency:       ~500 microseconds (disk)
-Compaction Speed:   ~100 MB/sec
-```
+Write throughput is bounded by the single writer thread. Read throughput scales with cores up to ~4 threads (cache contention limits further scaling).
 
-### Optimization Techniques
-
-1. **Write Batching**: WriteQueue groups operations
-2. **Bloom Filters**: 1% false positive rate, saves disk I/O
-3. **LRU Cache**: 80%+ hit rate on typical workloads
-4. **Async I/O**: Non-blocking writes via background threads
-5. **Zero-Copy**: mmap for SSTable reads (future work)
-
-### Scalability
-
-- **Storage**: Limited by disk space
-- **Memory**: ~1KB per key in MemTable
-- **Throughput**: Scales with number of cores (thread pool)
-- **Cluster**: Linear read scaling with follower count
+---
 
 ## Testing
 
-### Unit Tests
+### Unit tests
 
 ```bash
-# Run all tests
+# Run everything (engine + Raft)
 ./scripts/test.sh
 
-# Run specific test
-./build/engine/engine_tests --gtest_filter=MemTableTest.*
+# Engine tests only
+./build/engine/kv_engine_tests
+
+# Raft unit tests only
+./build/distributed/kv_distributed_tests
 ```
 
-### Integration Tests
+**Raft test suites (23 tests total):**
+
+| Suite | Tests | What's covered |
+|-------|-------|----------------|
+| `test_raft_serialization` | 8 | Roundtrip for all 4 RPC structs; pipe chars in values; empty key/value |
+| `test_raft_vote` | 7 | Term checks, double-vote prevention, log freshness (§5.4), step-down |
+| `test_raft_append_entries` | 8 | Heartbeat, stale term, missing prev entry, append, idempotency, conflict truncation, commit advance |
+
+Tests construct `RaftNode` objects and call `handleRequestVote` / `handleAppendEntries` directly — no threads or sockets, so tests are fast and deterministic.
+
+### Integration tests (Docker)
 
 ```bash
-# Test 3-node cluster locally
-./scripts/run.sh cluster
-
-# In another terminal
-./build/cli/kvstore-cli --port 9000 set test1 value1
-./build/cli/kvstore-cli --port 9001 get test1  # Should work (replicated)
-./build/cli/kvstore-cli --port 9001 set test2 value2  # Should fail (follower)
+# Full Docker build + cluster test
+./scripts/docker-build.sh && ./scripts/docker-up.sh
+sleep 10
+# Verify a leader was elected
+for c in kv-leader kv-follower-1 kv-follower-2; do docker logs $c 2>&1 | grep "Won election"; done
 ```
 
-### CI/CD
+### CI/CD (GitHub Actions)
 
-GitHub Actions automatically:
-- ✅ Builds all components
-- ✅ Runs unit tests
-- ✅ Runs static analysis (cppcheck)
-- ✅ Checks code formatting (clang-format)
-- ✅ Builds and tests Docker images
-- ✅ Verifies cluster connectivity
+Two jobs run on every push and pull request to `main`:
+
+| Job | What runs |
+|-----|-----------|
+| **Build, Test & Lint** | CMake build → engine tests → Raft unit tests → cppcheck static analysis |
+| **Docker Build & Integration Test** | Docker image build → 3-node cluster → leader election check → PUT/GET smoke test |
+
+---
 
 ## Project Structure
 
 ```
-kv-store/
-├── engine/              # C++ LSM-tree storage engine
-│   ├── include/         # Header files
-│   ├── src/             # Implementation
-│   ├── tests/           # Unit tests
-│   └── benchmarks/      # Performance benchmarks
-├── server/              # TCP server with replication
-│   ├── include/         # Server headers
-│   └── src/             # Server implementation
-├── distributed/         # Replication layer
-│   ├── replication/     # Leader/follower logic
-│   └── failure/         # Heartbeat detection
-├── cli/                 # Go command-line interface
-│   ├── cmd/             # CLI entry point
-│   └── internal/        # CLI implementation
-├── docker/              # Docker configuration
-│   ├── Dockerfile       # Multi-stage build
-│   ├── docker-compose.yml  # 3-node cluster
-│   └── configs/         # Node configurations
-├── terraform/           # AWS infrastructure
-│   ├── main.tf          # EC2, VPC, security groups
-│   ├── variables.tf     # Configuration variables
-│   └── outputs.tf       # Cluster endpoints
-└── scripts/             # Build and deployment scripts
-    ├── build.sh         # Build system
-    ├── test.sh          # Test runner
-    ├── docker-*.sh      # Docker commands
-    └── deploy.sh        # AWS deployment
+distributed-kv-storage/
+├── engine/                  # C++ LSM-tree storage engine
+│   ├── include/             # Public headers
+│   ├── src/                 # Engine, MemTable, SSTable, WAL, LRU cache, write queue
+│   ├── tests/               # Unit tests (MemTable, SSTable, WAL, engine, LRU, bloom filter)
+│   └── benchmarks/          # Multithreaded throughput benchmarks
+│
+├── distributed/             # Raft consensus library
+│   ├── include/             # replication_types.h, raft_node.h, raft_rpc.h, ...
+│   ├── replication/         # RaftNode, RaftRPC, log entry serialization
+│   ├── persistence/         # RaftPersistence (term/vote), ClusterPersistence (peer list)
+│   ├── failure/             # Heartbeat primitives
+│   ├── membership/          # Node registry
+│   ├── server/              # distributed::TcpServer (Raft-aware request router)
+│   └── tests/               # Raft unit tests (vote, AppendEntries, serialization)
+│
+├── server/                  # kv_server binary
+│   ├── include/             # ServerConfig, TcpServer, ConnectionHandler
+│   └── src/                 # Main entry point, TCP accept loop, command dispatch
+│
+├── cli/                     # Go command-line client
+│   ├── cmd/                 # CLI entry point
+│   └── internal/            # Connection, command formatting
+│
+├── docker/                  # Container setup
+│   ├── Dockerfile           # Multi-stage build (builder + minimal runtime)
+│   ├── docker-compose.yml   # 3-node cluster with bridge network
+│   └── configs/             # Per-node server.yaml files
+│
+├── scripts/                 # Developer and CI scripts
+│   ├── build.sh             # CMake wrapper
+│   ├── test.sh              # Runs engine + Raft tests
+│   ├── ci.sh                # Full CI pipeline (build, test, lint, optional Docker)
+│   ├── docker-build.sh      # Build Docker images
+│   ├── docker-up.sh         # Start cluster
+│   ├── docker-down.sh       # Stop cluster
+│   └── docker-logs.sh       # Tail all node logs
+│
+└── .github/workflows/
+    └── ci.yml               # GitHub Actions (build/test/lint + Docker integration)
 ```
 
-## Known Limitations
-
-1. **No Leader Election**: Leader must be manually designated
-2. **Fixed Cluster Size**: 3 nodes only (not dynamic)
-3. **Sequential Log Replay**: Followers must receive all entries in order
-4. **No Authentication**: Insecure (use VPC/firewall in production)
-5. **Single-Key Operations**: No batch operations or transactions
-6. **In-Memory Bloom Filters**: Not persisted (rebuilt on startup)
-
-## Future Improvements
-
-- [ ] Implement Raft consensus for leader election
-- [ ] Add range queries and scans
-- [ ] Implement MVCC for snapshot isolation
-- [ ] Add Prometheus metrics endpoint
-- [ ] Implement backup and restore
-- [ ] Support dynamic cluster membership
-- [ ] Add TLS/SSL encryption
-- [ ] Implement read replicas
-- [ ] Add query optimizer
-- [ ] Support secondary indexes
+---
 
 ## License
 
-This project is licensed under the MIT License - see the LICENSE file for details.
+MIT — see [LICENSE](LICENSE) for details.
 
-## Acknowledgments
+## Acknowledgements
 
-- Inspired by [LevelDB](https://github.com/google/leveldb) and [RocksDB](https://github.com/facebook/rocksdb)
-- LSM-tree design from the [Bigtable paper](https://research.google/pubs/pub27898/)
-- Replication concepts from [Raft](https://raft.github.io/)
+- Storage engine design inspired by [LevelDB](https://github.com/google/leveldb) and the [Bigtable paper](https://research.google/pubs/pub27898/)
+- Consensus algorithm from the [Raft paper](https://raft.github.io/raft.pdf) (Ongaro & Ousterhout, 2014)
