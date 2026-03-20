@@ -64,17 +64,28 @@ struct ReplicationMessage {
 };
 
 struct PeerInfo {
+    uint32_t node_id = 0;
     std::string host;
-    uint16_t port;
+    uint16_t port;        // replication port (Raft RPC)
+    uint16_t client_port; // client-facing port (TcpServer)
     int socket_fd = -1;
     bool connected = false;
 };
+
+// Read semantics for GET requests served by TcpServer.
+//   STALE        — serve directly from the local engine; fast but may return
+//                  a slightly stale value if the node is a replica.
+//   LINEARIZABLE — leader sends a heartbeat round before serving; confirms it
+//                  is still the leader, satisfying linearizability.
+enum class ReadConsistency : uint8_t { STALE = 0, LINEARIZABLE = 1 };
 
 struct ReplicationConfig {
     uint32_t node_id;
     NodeRole role;
     std::string host;
-    uint16_t replication_port;
+    uint16_t replication_port; // Raft RPC listener
+    uint16_t client_port = 0;  // TcpServer listener
+    ReadConsistency read_consistency = ReadConsistency::STALE;
     std::vector<PeerInfo> peers;
 };
 

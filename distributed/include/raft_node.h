@@ -49,6 +49,16 @@ class RaftNode {
     // Index of the highest log entry applied to the state machine (thread-safe).
     uint64_t lastApplied() const;
 
+    // Returns "host:client_port" of the current leader so clients can redirect.
+    // Returns "" when this node is the leader or the leader is unknown.
+    std::string leaderHostPort() const;
+
+    // Linearizable-read helper: sends a round of empty AppendEntries to all
+    // peers and returns true if a majority acknowledged (confirming this node
+    // is still the leader).  Returns false immediately if not LEADER or if the
+    // node steps down during the round.
+    bool verifyLeadership();
+
     // Append entry to the leader's log and replicate to a majority of peers.
     // Blocks until a quorum acks or replication fails (stepped down, network).
     // Returns true when the entry is committed (commit_index advanced to
@@ -70,6 +80,7 @@ class RaftNode {
     mutable std::mutex raft_mutex_;
 
     NodeRole            role_{NodeRole::FOLLOWER};
+    int32_t             current_leader_id_{-1}; // node_id of known leader; -1 = unknown
     RaftPersistentState persistent_state_;   // current_term, voted_for
     RaftVolatileState   volatile_state_;     // commit_index, last_applied
     RaftLeaderState     leader_state_;       // next_index, match_index

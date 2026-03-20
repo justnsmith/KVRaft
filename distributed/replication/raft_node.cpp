@@ -115,6 +115,74 @@ void RaftNode::setApplyCallback(ApplyCallback cb) {
     apply_callback_ = std::move(cb);
 }
 
+std::string RaftNode::leaderHostPort() const {
+    std::lock_guard<std::mutex> lk(raft_mutex_);
+    if (current_leader_id_ < 0) return "";
+    auto lid = static_cast<uint32_t>(current_leader_id_);
+    if (lid == config_.node_id) return "";  // we are the leader
+    for (const auto &p : config_.peers) {
+        if (p.node_id == lid) {
+            return p.host + ":" + std::to_string(p.client_port);
+        }
+    }
+    return "";
+}
+
+bool RaftNode::verifyLeadership() {
+    size_t peer_count = rpc_.peerCount();
+    std::vector<AppendEntriesArgs> args(peer_count);
+
+    {
+        std::lock_guard<std::mutex> lk(raft_mutex_);
+        if (role_ != NodeRole::LEADER) return false;
+
+        for (size_t i = 0; i < peer_count; ++i) {
+            uint32_t peer_port = config_.peers[i].port;
+            uint64_t next_idx  = leader_state_.next_index[peer_port];
+
+            args[i].term         = persistent_state_.current_term;
+            args[i].leader_id    = config_.node_id;
+            args[i].leader_commit = volatile_state_.commit_index;
+
+            if (next_idx > 1) {
+                uint64_t prev_idx = next_idx - 1;
+                auto pit = std::find_if(log_.begin(), log_.end(),
+                    [prev_idx](const LogEntry &e) { return e.index == prev_idx; });
+                if (pit != log_.end()) {
+                    args[i].prev_log_index = pit->index;
+                    args[i].prev_log_term  = pit->term;
+                }
+            }
+            // No entries — pure heartbeat for leadership confirmation.
+        }
+    }
+
+    std::vector<std::optional<AppendEntriesReply>> replies(peer_count);
+    std::vector<std::thread> threads;
+    for (size_t i = 0; i < peer_count; ++i) {
+        threads.emplace_back([this, i, &args, &replies] {
+            replies[i] = rpc_.sendAppendEntries(i, args[i]);
+        });
+    }
+    for (auto &t : threads) t.join();
+
+    std::lock_guard<std::mutex> lk(raft_mutex_);
+    if (role_ != NodeRole::LEADER) return false;
+
+    int acks = 1;  // count self
+    for (size_t i = 0; i < peer_count; ++i) {
+        if (!replies[i]) continue;
+        if (replies[i]->term > persistent_state_.current_term) {
+            becomeFollowerLocked(replies[i]->term);
+            return false;
+        }
+        if (replies[i]->success) ++acks;
+    }
+
+    int majority = static_cast<int>(peer_count + 1) / 2 + 1;
+    return role_ == NodeRole::LEADER && acks >= majority;
+}
+
 // ── election timer ──────────────────────────────────────────────────────────
 
 void RaftNode::resetElectionDeadlineLocked() {
@@ -254,6 +322,7 @@ void RaftNode::startElection() {
         if (votes_received >= majority) {
             // Won the election — transition to LEADER.
             role_ = NodeRole::LEADER;
+            current_leader_id_ = static_cast<int32_t>(config_.node_id);
 
             // Initialise leader volatile state (Raft §5.3).
             // nextIndex[peer] = last log index + 1 (optimistic).
@@ -623,6 +692,9 @@ AppendEntriesReply RaftNode::handleAppendEntries(const AppendEntriesArgs &args) 
     if (args.term > persistent_state_.current_term || role_ != NodeRole::FOLLOWER) {
         becomeFollowerLocked(args.term);
     }
+
+    // Record who the current leader is (used for client redirect responses).
+    current_leader_id_ = static_cast<int32_t>(args.leader_id);
 
     // Reset election timer — the leader is alive.
     resetElectionDeadlineLocked();
