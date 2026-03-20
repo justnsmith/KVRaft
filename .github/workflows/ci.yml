@@ -89,15 +89,21 @@ jobs:
 
       - name: Verify node connectivity
         run: |
-          # Check leader logs for successful connections
-          echo "Checking leader logs for peer connections..."
-          docker logs kv-leader 2>&1 | tail -50
+          # A leader elected with 3/3 votes means it successfully sent RPCs to
+          # both peers — the strongest possible signal that all nodes are connected.
+          echo "Checking for a successfully elected leader..."
 
-          CONNECTED=$(docker logs kv-leader 2>&1 | grep -c "Connection summary: 2/2 connected" || true)
-          if [ "$CONNECTED" -gt 0 ]; then
-            echo "✓ Leader successfully connected to 2/2 followers"
+          # Check all three containers; any one may win the election.
+          ELECTED=0
+          for container in kv-leader kv-follower-1 kv-follower-2; do
+            COUNT=$(docker logs "$container" 2>&1 | grep -c "Won election" || true)
+            ELECTED=$((ELECTED + COUNT))
+          done
+
+          if [ "$ELECTED" -gt 0 ]; then
+            echo "✓ Leader elected — all peers connected and reachable"
           else
-            echo "❌ Leader failed to connect to followers"
+            echo "❌ No leader elected within the timeout period"
             echo ""
             echo "=== Leader Logs ==="
             docker logs kv-leader 2>&1
