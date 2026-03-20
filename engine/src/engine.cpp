@@ -244,6 +244,43 @@ bool StorageEngine::get(const std::string &key, Entry &out) const {
     return true;
 }
 
+std::map<std::string, std::string> StorageEngine::scan(const std::string &startKey, const std::string &endKey) const {
+    // Merge entries from all sources, keeping highest sequence number per key
+    std::map<std::string, Entry> candidates;
+
+    auto mergeIn = [&](const std::map<std::string, Entry> &source) {
+        for (const auto &[key, entry] : source) {
+            auto it = candidates.find(key);
+            if (it == candidates.end() || entry.seq > it->second.seq) {
+                candidates[key] = entry;
+            }
+        }
+    };
+
+    mergeIn(memtable_.scan(startKey, endKey));
+
+    auto immutable = std::atomic_load(&immutable_memtable_);
+    if (immutable) {
+        mergeIn(immutable->scan(startKey, endKey));
+    }
+
+    auto version = version_manager_.getCurrentVersion();
+    for (const auto &sst : version->sstables) {
+        if (sst) {
+            mergeIn(sst->scan(startKey, endKey));
+        }
+    }
+
+    // Filter out tombstones
+    std::map<std::string, std::string> result;
+    for (const auto &[key, entry] : candidates) {
+        if (entry.type == EntryType::PUT) {
+            result[key] = entry.value;
+        }
+    }
+    return result;
+}
+
 void StorageEngine::ls() const {
     const auto currentMemtable = memtable_.snapshot();
     if (!currentMemtable.empty()) {

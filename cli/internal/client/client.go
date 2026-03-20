@@ -14,6 +14,7 @@ type Client struct {
 	Port    int
 	Timeout time.Duration
 	conn    net.Conn
+	reader  *bufio.Reader // persisted so multi-line responses are read correctly
 }
 
 // NewClient creates a new KV client
@@ -35,6 +36,7 @@ func (c *Client) Connect() error {
 	}
 
 	c.conn = conn
+	c.reader = bufio.NewReader(c.conn)
 
 	// Set read/write deadlines
 	if err := c.conn.SetDeadline(time.Now().Add(c.Timeout)); err != nil {
@@ -43,8 +45,7 @@ func (c *Client) Connect() error {
 	}
 
 	// Read welcome message
-	reader := bufio.NewReader(c.conn)
-	welcome, err := reader.ReadString('\n')
+	welcome, err := c.reader.ReadString('\n')
 	if err != nil {
 		_ = c.conn.Close()
 		return fmt.Errorf("failed to read welcome message: %w", err)
@@ -66,7 +67,16 @@ func (c *Client) Close() error {
 	return nil
 }
 
-// sendCommand sends a command and reads the response
+// readLine reads one \n-terminated line from the server, stripping \r\n
+func (c *Client) readLine() (string, error) {
+	line, err := c.reader.ReadString('\n')
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimRight(line, "\r\n"), nil
+}
+
+// sendCommand sends a command and reads a single-line response
 func (c *Client) sendCommand(cmd string) (*Response, error) {
 	if c.conn == nil {
 		return nil, fmt.Errorf("not connected to server")
@@ -83,9 +93,7 @@ func (c *Client) sendCommand(cmd string) (*Response, error) {
 		return nil, fmt.Errorf("failed to send command: %w", err)
 	}
 
-	// Read response
-	reader := bufio.NewReader(c.conn)
-	line, err := reader.ReadString('\n')
+	line, err := c.readLine()
 	if err != nil {
 		return nil, fmt.Errorf("failed to read response: %w", err)
 	}
@@ -106,6 +114,29 @@ func (c *Client) Set(key, value string) (*Response, error) {
 // Delete removes a key
 func (c *Client) Delete(key string) (*Response, error) {
 	return c.sendCommand(fmt.Sprintf("%s %s", CommandDelete, key))
+}
+
+// Scan returns all live key-value pairs where startKey <= key <= endKey
+func (c *Client) Scan(startKey, endKey string) (*ScanResponse, error) {
+	if c.conn == nil {
+		return nil, fmt.Errorf("not connected to server")
+	}
+
+	if err := c.conn.SetDeadline(time.Now().Add(c.Timeout)); err != nil {
+		return nil, fmt.Errorf("failed to set deadline: %w", err)
+	}
+
+	_, err := fmt.Fprintf(c.conn, "%s", formatCommand(fmt.Sprintf("%s %s %s", CommandScan, startKey, endKey)))
+	if err != nil {
+		return nil, fmt.Errorf("failed to send scan command: %w", err)
+	}
+
+	firstLine, err := c.readLine()
+	if err != nil {
+		return nil, fmt.Errorf("failed to read scan response: %w", err)
+	}
+
+	return parseScanResponse(firstLine, c.readLine)
 }
 
 // Ping checks server connectivity

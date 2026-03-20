@@ -16,6 +16,8 @@ class MemTable {
     bool put(const std::string &key, const std::string &value, uint64_t seqNumber);
     bool del(const std::string &key, uint64_t seqNumber);
     bool get(const std::string &key, Entry &out) const;
+    // Returns all entries with startKey <= key <= endKey (inclusive on both ends)
+    std::map<std::string, Entry> scan(const std::string &startKey, const std::string &endKey) const;
     const std::map<std::string, Entry> snapshot() const;
     void clear();
     size_t getSize() const;

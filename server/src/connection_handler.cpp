@@ -27,6 +27,8 @@ CommandType ProtocolParser::parseCommand(const std::string &cmd) {
         return CommandType::GET;
     if (upper == "DELETE" || upper == "DEL")
         return CommandType::DELETE;
+    if (upper == "SCAN")
+        return CommandType::SCAN;
     if (upper == "PING")
         return CommandType::PING;
     if (upper == "QUIT" || upper == "EXIT")
@@ -77,6 +79,20 @@ std::optional<Request> ProtocolParser::parse(const std::string &line) {
         // Format: GET key or DELETE key
         req.key = rest;
         if (req.key.empty()) {
+            return std::nullopt;
+        }
+        break;
+    }
+
+    case CommandType::SCAN: {
+        // Format: SCAN startKey endKey
+        size_t keyEnd = rest.find(' ');
+        if (keyEnd == std::string::npos) {
+            return std::nullopt;
+        }
+        req.key = rest.substr(0, keyEnd);   // startKey
+        req.value = trim(rest.substr(keyEnd + 1)); // endKey
+        if (req.key.empty() || req.value.empty()) {
             return std::nullopt;
         }
         break;

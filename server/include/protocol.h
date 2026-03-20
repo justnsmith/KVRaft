@@ -3,25 +3,30 @@
 
 #include <optional>
 #include <string>
-#include <variant>
+#include <utility>
+#include <vector>
+
 
 namespace kv {
 
-enum class CommandType { PUT, GET, DELETE, PING, QUIT, STATUS, UNKNOWN };
+enum class CommandType { PUT, GET, DELETE, SCAN, PING, QUIT, STATUS, UNKNOWN };
 
 struct Request {
     CommandType type;
     std::string key;
-    std::string value; // Only used for PUT
+    std::string value; // PUT: value; SCAN: endKey (key holds startKey)
 };
 
 struct Response {
     bool success;
     std::string message;
-    std::optional<std::string> value; // For GET responses
+    std::optional<std::string> value;                        // For GET responses
+    std::vector<std::pair<std::string, std::string>> entries; // For SCAN responses
+    bool is_scan_result{false};
 
     static Response ok(const std::string &msg = "OK");
     static Response okWithValue(const std::string &value);
+    static Response scanResult(const std::vector<std::pair<std::string, std::string>> &entries);
     static Response notFound();
     static Response error(const std::string &msg);
     std::string serialize() const;

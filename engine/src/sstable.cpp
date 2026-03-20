@@ -237,6 +237,78 @@ std::optional<Entry> SSTable::get(const std::string &key) const {
     return std::nullopt;
 }
 
+std::map<std::string, Entry> SSTable::scan(const std::string &startKey, const std::string &endKey) const {
+    std::map<std::string, Entry> result;
+
+    if (startKey > max_key_ || endKey < min_key_) {
+        return result;
+    }
+
+    // Use index to find the file offset just before startKey
+    uint64_t start_offset = 0;
+    if (!index_.empty()) {
+        auto it = std::upper_bound(index_.begin(), index_.end(), startKey,
+                                   [](const std::string &k, const IndexEntry &entry) { return k < entry.key; });
+        if (it != index_.begin()) {
+            --it;
+            start_offset = it->offset;
+        }
+    }
+
+    if (read_fd_ < 0) {
+        return result;
+    }
+
+    size_t chunk_size = metadata_offset_ - start_offset;
+    std::vector<char> buf(chunk_size);
+
+    ssize_t bytes_read = ::pread(read_fd_, buf.data(), chunk_size, static_cast<off_t>(start_offset));
+    if (bytes_read <= 0) {
+        return result;
+    }
+
+    size_t pos = 0;
+    size_t available = static_cast<size_t>(bytes_read);
+
+    auto read_val = [&](auto &dst) -> bool {
+        constexpr size_t sz = sizeof(dst);
+        if (pos + sz > available) return false;
+        std::memcpy(&dst, buf.data() + pos, sz);
+        pos += sz;
+        return true;
+    };
+
+    while (pos < available) {
+        uint64_t seq;
+        EntryType type;
+        uint32_t keyLen, valueLen;
+
+        if (!read_val(seq) || !read_val(type) || !read_val(keyLen) || !read_val(valueLen))
+            break;
+        if (pos + keyLen > available)
+            break;
+
+        std::string k(buf.data() + pos, keyLen);
+        pos += keyLen;
+
+        std::string v;
+        if (type == EntryType::PUT) {
+            if (pos + valueLen > available)
+                break;
+            v.assign(buf.data() + pos, valueLen);
+            pos += valueLen;
+        }
+
+        if (k > endKey) break;
+
+        if (k >= startKey) {
+            result[k] = Entry{v, seq, type};
+        }
+    }
+
+    return result;
+}
+
 std::map<std::string, Entry> SSTable::getData() const {
     std::map<std::string, Entry> data;
 

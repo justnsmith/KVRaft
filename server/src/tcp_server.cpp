@@ -283,7 +283,7 @@ Response TcpServer::executeCommand(const Request &req) {
         }
 
         // ── reads ─────────────────────────────────────────────────────────────
-        if (req.type == CommandType::GET) {
+        if (req.type == CommandType::GET || req.type == CommandType::SCAN) {
             if (raft_node_ && config_.read_consistency == distributed::ReadConsistency::LINEARIZABLE) {
                 if (raft_node_->role() != distributed::NodeRole::LEADER) {
                     std::string lhp = raft_node_->leaderHostPort();
@@ -297,11 +297,18 @@ Response TcpServer::executeCommand(const Request &req) {
                 }
             }
 
-            Entry entry;
-            bool found = engine_->get(req.key, entry);
-            if (found && entry.type == EntryType::PUT)
-                return Response::okWithValue(entry.value);
-            return Response::notFound();
+            if (req.type == CommandType::GET) {
+                Entry entry;
+                bool found = engine_->get(req.key, entry);
+                if (found && entry.type == EntryType::PUT)
+                    return Response::okWithValue(entry.value);
+                return Response::notFound();
+            }
+
+            // SCAN: req.key = startKey, req.value = endKey
+            auto data = engine_->scan(req.key, req.value);
+            std::vector<std::pair<std::string, std::string>> entries(data.begin(), data.end());
+            return Response::scanResult(entries);
         }
 
         // ── other commands ────────────────────────────────────────────────────

@@ -148,6 +148,54 @@ func (f *Formatter) printJSON(data interface{}) {
 	fmt.Println(string(b))
 }
 
+// ScanResultEntry is passed to PrintScanResults
+type ScanResultEntry struct {
+	Key   string
+	Value string
+}
+
+// PrintScanResults prints the results of a SCAN command
+func (f *Formatter) PrintScanResults(startKey, endKey string, entries []ScanResultEntry) {
+	if f.Format == "json" {
+		rows := make([]map[string]interface{}, 0, len(entries))
+		for _, e := range entries {
+			var parsedValue interface{}
+			if err := json.Unmarshal([]byte(e.Value), &parsedValue); err == nil {
+				rows = append(rows, map[string]interface{}{"key": e.Key, "value": parsedValue})
+			} else {
+				rows = append(rows, map[string]interface{}{"key": e.Key, "value": e.Value})
+			}
+		}
+		f.printJSON(map[string]interface{}{
+			"success": true,
+			"range":   map[string]string{"start": startKey, "end": endKey},
+			"count":   len(entries),
+			"results": rows,
+		})
+		return
+	}
+
+	if f.ColorEnabled {
+		color.Cyan("Scan [%s .. %s] — %d result(s)", startKey, endKey, len(entries))
+	} else {
+		fmt.Printf("Scan [%s .. %s] — %d result(s)\n", startKey, endKey, len(entries))
+	}
+
+	if len(entries) == 0 {
+		return
+	}
+
+	fmt.Println("---------------------")
+	for _, e := range entries {
+		if f.ColorEnabled {
+			color.Green("%s", e.Key)
+		} else {
+			fmt.Printf("%s\n", e.Key)
+		}
+		fmt.Printf("  %s\n", e.Value)
+	}
+}
+
 // PrintStatus formats and prints server status information
 func (f *Formatter) PrintStatus(data string) {
 	if f.Format == "json" {

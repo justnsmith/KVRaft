@@ -8,6 +8,7 @@ void run_sstable_tests(TestFramework &framework);
 void run_lru_cache_tests(TestFramework &framework);
 void run_table_version_tests(TestFramework &framework);
 void run_write_queue_tests(TestFramework &framework);
+void run_scan_tests(TestFramework &framework);
 
 int main() {
     TestFramework framework("All tests");
@@ -20,6 +21,7 @@ int main() {
     run_lru_cache_tests(framework);
     run_table_version_tests(framework);
     run_write_queue_tests(framework);
+    run_scan_tests(framework);
 
     framework.printSummary();
     return framework.exitCode();

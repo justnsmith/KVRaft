@@ -30,6 +30,7 @@ A distributed key-value storage engine built from scratch in C++ and Go. Uses an
 - **Bloom filters** (1% FPR) to skip irrelevant SSTable reads
 - **Sharded LRU cache** (16 shards, `std::shared_mutex`) for concurrent reads
 - **MPSC write queue** with batch processing and future-based back-pressure
+- **Range scans** — `SCAN startKey endKey` returns all live key-value pairs in an inclusive range, merging results across MemTable, immutable MemTable, and all SSTables by sequence number
 
 ### Distributed Consensus (Raft)
 - **Leader election** with randomized timeouts (150–300 ms election, 50 ms heartbeat)
@@ -262,12 +263,13 @@ The server speaks a simple newline-terminated text protocol over TCP.
 ### Commands
 
 ```
-PING                  Health check
-PUT <key> <value>     Store a key-value pair (leader only)
-GET <key>             Retrieve a value
-DELETE <key>          Remove a key (leader only)
-STATUS                Node information
-QUIT                  Close the connection
+PING                        Health check
+PUT <key> <value>           Store a key-value pair (leader only)
+GET <key>                   Retrieve a value
+DELETE <key>                Remove a key (leader only)
+SCAN <startKey> <endKey>    Return all live keys in [startKey, endKey] (inclusive)
+STATUS                      Node information
+QUIT                        Close the connection
 ```
 
 ### Responses
@@ -278,6 +280,8 @@ QUIT                  Close the connection
 +OK STORED                      PUT succeeded and committed
 +OK DELETED                     DELETE succeeded and committed
 +VALUE <value>                  GET found the key
+*<count>                        SCAN header — number of key-value pairs that follow
+<key>\r\n<value>\r\n ...        SCAN results, one key then one value per line, repeated count times
 -NOT_FOUND                      Key does not exist
 -ERR NOT_LEADER host:port       This node is not the leader; retry at host:port
 -ERR REPLICATION_FAILED         Write could not reach a majority of peers
@@ -293,11 +297,23 @@ PUT city london
 +OK STORED
 GET city
 +VALUE london
+PUT country france
++OK STORED
+PUT continent europe
++OK STORED
+SCAN city country
+*2
+city
+london
+country
+france
+SCAN x z
+*0
 STATUS
 +VALUE Node ID: 2
 Role: LEADER
 Term: 1
-Last Applied: 1
+Last Applied: 3
 Active Connections: 1
 DELETE city
 +OK DELETED
@@ -305,6 +321,32 @@ GET city
 -NOT_FOUND
 QUIT
 +OK BYE
+```
+
+### CLI scan command
+
+```
+$ kv scan city country
+Scan [city .. country] — 2 result(s)
+---------------------
+city
+  london
+country
+  france
+
+$ kv scan x z
+Scan [x .. z] — 0 result(s)
+
+$ kv --format json scan city country
+{
+  "count": 2,
+  "range": { "start": "city", "end": "country" },
+  "results": [
+    { "key": "city",    "value": "london" },
+    { "key": "country", "value": "france"  }
+  ],
+  "success": true
+}
 ```
 
 ### Non-leader redirect

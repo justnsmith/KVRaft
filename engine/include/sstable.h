@@ -47,6 +47,8 @@ class SSTable {
 
     static SSTable flush(const std::map<std::string, Entry> &snapshot, const std::string &dir_path, uint64_t flush_counter);
     std::optional<Entry> get(const std::string &key) const;
+    // Returns all entries with startKey <= key <= endKey (inclusive on both ends)
+    std::map<std::string, Entry> scan(const std::string &startKey, const std::string &endKey) const;
     const std::string &filename() const;
     std::map<std::string, Entry> getData() const;
 

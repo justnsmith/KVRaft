@@ -23,6 +23,17 @@ bool MemTable::get(const std::string &key, Entry &out) const {
     return true;
 }
 
+std::map<std::string, Entry> MemTable::scan(const std::string &startKey, const std::string &endKey) const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    std::map<std::string, Entry> result;
+    auto it = memtable_.lower_bound(startKey);
+    while (it != memtable_.end() && it->first <= endKey) {
+        result[it->first] = it->second;
+        ++it;
+    }
+    return result;
+}
+
 const std::map<std::string, Entry> MemTable::snapshot() const {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     return memtable_;

@@ -44,6 +44,8 @@ class StorageEngine {
     bool put(const std::string &key, const std::string &value);
     bool del(const std::string &key);
     bool get(const std::string &key, Entry &out) const;
+    // Returns all live key-value pairs with startKey <= key <= endKey (inclusive on both ends)
+    std::map<std::string, std::string> scan(const std::string &startKey, const std::string &endKey) const;
 
     std::future<bool> putAsync(const std::string &key, const std::string &value);
     std::future<bool> delAsync(const std::string &key);
