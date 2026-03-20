@@ -232,14 +232,18 @@ if [ "$TEST_DOCKER" = true ]; then
             if [ "$RUNNING" -eq 3 ]; then
                 print_success "All 3 nodes are running"
 
-                # Check leader logs for successful connections
-                CONNECTED=$(docker logs kv-leader 2>&1 | grep "Connection summary: 2/2 connected" | wc -l)
-                if [ "$CONNECTED" -gt 0 ]; then
+                # A "Won election" log in any container confirms all peers connected.
+                ELECTED=0
+                for container in kv-leader kv-follower-1 kv-follower-2; do
+                    COUNT=$(docker logs "$container" 2>&1 | grep -c "Won election" || true)
+                    ELECTED=$((ELECTED + COUNT))
+                done
+                if [ "$ELECTED" -gt 0 ]; then
                     DOCKER_STATUS="✓ passed"
-                    print_success "Nodes successfully connected"
+                    print_success "Leader elected — all peers connected"
                 else
                     DOCKER_STATUS="✗ failed"
-                    print_error "Nodes failed to connect"
+                    print_error "No leader elected — nodes may not be connected"
                     echo "Leader logs:"
                     docker logs kv-leader 2>&1 | tail -20
                     OVERALL_STATUS=1

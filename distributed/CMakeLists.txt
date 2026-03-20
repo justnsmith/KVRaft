@@ -35,3 +35,36 @@ target_compile_options(kv_distributed
 
 # Canonical target for consumers
 add_library(kv::distributed ALIAS kv_distributed)
+
+# ── Tests ─────────────────────────────────────────────────────────────────────
+
+enable_testing()
+
+add_executable(kv_distributed_tests
+    tests/main.cpp
+    tests/test_raft_vote.cpp
+    tests/test_raft_append_entries.cpp
+    tests/test_raft_serialization.cpp
+)
+
+target_include_directories(kv_distributed_tests
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_SOURCE_DIR}/engine/include   # for test_framework.h
+)
+
+target_link_libraries(kv_distributed_tests
+    PRIVATE
+        kv_distributed
+        kv_engine_core   # provides TestFramework and its implementation
+)
+
+target_compile_options(kv_distributed_tests
+    PRIVATE
+        -Wall -Wextra -Wpedantic
+)
+
+add_test(
+    NAME kv_distributed_tests
+    COMMAND kv_distributed_tests
+)

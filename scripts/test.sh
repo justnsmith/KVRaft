@@ -94,13 +94,29 @@ if [ "$USE_VALGRIND" = true ]; then
   Ubuntu: sudo apt-get install valgrind"; then
         exit 1
     fi
-    print_info "Running tests with valgrind..."
+    print_info "Running engine tests with valgrind..."
     valgrind --leak-check=full --error-exitcode=1 "$TEST_EXECUTABLE"
     TEST_RESULT=$?
 else
-    print_info "Running tests..."
+    print_info "Running engine tests..."
     (cd "$BUILD_DIR/engine" && ctest $CTEST_ARGS)
-    TEST_RESULT=$?
+    ENGINE_RESULT=$?
+
+    print_info "Running distributed (Raft) tests..."
+    DIST_TEST="$BUILD_DIR/distributed/kv_distributed_tests"
+    if [ -f "$DIST_TEST" ]; then
+        "$DIST_TEST" 2>/dev/null
+        DIST_RESULT=$?
+    else
+        print_error "Distributed test binary not found: $DIST_TEST"
+        DIST_RESULT=1
+    fi
+
+    if [ $ENGINE_RESULT -ne 0 ] || [ $DIST_RESULT -ne 0 ]; then
+        TEST_RESULT=1
+    else
+        TEST_RESULT=0
+    fi
 fi
 
 echo ""
