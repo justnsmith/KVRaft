@@ -14,7 +14,7 @@ RaftNode::RaftNode(const ReplicationConfig &config, const std::string &data_dir)
     : config_(config),
       persistence_(data_dir),
       cluster_persistence_(data_dir),
-      rpc_(config.peers),
+      rpc_(config_.peers),   // bind to the owned copy, not the constructor parameter
       rng_(std::random_device{}()) {
 
     // Restore persisted term/vote from the last run (or zero state on first boot).
