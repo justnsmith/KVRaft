@@ -1,6 +1,7 @@
 #ifndef DISTRIBUTED_RAFT_NODE_H
 #define DISTRIBUTED_RAFT_NODE_H
 
+#include "cluster_persistence.h"
 #include "raft_persistence.h"
 #include "raft_rpc.h"
 #include "replication_types.h"
@@ -88,7 +89,8 @@ class RaftNode {
     std::vector<LogEntry> log_;
 
     // --- persistence -------------------------------------------------------
-    RaftPersistence persistence_;
+    RaftPersistence     persistence_;
+    ClusterPersistence  cluster_persistence_;
 
     // --- RPC client --------------------------------------------------------
     RaftRPC rpc_;

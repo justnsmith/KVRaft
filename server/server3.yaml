@@ -1,17 +1,24 @@
 node:
   id: 3
-  role: "follower"
 
 server:
   host: "127.0.0.1"
   port: 9002
   threads: 4
 
+replication:
+  port: 9102
+  read_consistency: "stale"
+
 peers:
-  - host: "127.0.0.1"
-    port: 9000
-  - host: "127.0.0.1"
-    port: 9001
+  - node_id: 1
+    host: "127.0.0.1"
+    replication_port: 9100
+    client_port: 9000
+  - node_id: 2
+    host: "127.0.0.1"
+    replication_port: 9101
+    client_port: 9001
 
 storage:
   data_dir: "build/data3"

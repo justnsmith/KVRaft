@@ -2,6 +2,8 @@
 #define TCP_SERVER_H
 #include "engine.h"
 #include "protocol.h"
+#include "replication_types.h"
+#include "raft_node.h"
 #include <atomic>
 #include <condition_variable>
 #include <functional>
@@ -11,13 +13,6 @@
 #include <string>
 #include <thread>
 #include <vector>
-
-// Forward declarations from distributed layer
-namespace distributed {
-class Leader;
-class Follower;
-struct LogEntry;
-} // namespace distributed
 
 namespace kv {
 
@@ -38,20 +33,29 @@ class ThreadPool {
     std::atomic<bool> shutdown_{false};
 };
 
-struct ServerConfig {
-    std::string host = "127.0.0.1";
-    uint16_t port = 9000;
-    int num_threads = 4;
-    std::string data_dir = "data";
-    size_t cache_size = 1000;
-    int accept_timeout_ms = 1000;
-    size_t max_connections = 1000;
+// Per-peer configuration — maps a peer node to both its Raft RPC port and the
+// client-facing port the TcpServer listens on (used for NOT_LEADER redirects).
+struct PeerConfig {
+    uint32_t    node_id          = 0;
+    std::string host;
+    uint16_t    replication_port = 0; // Raft RPC listener
+    uint16_t    client_port      = 0; // Client-facing TcpServer port
+};
 
-    // Replication config
-    uint32_t node_id = 0;
-    std::string role;
-    uint16_t replication_port = 0;
-    std::vector<std::pair<std::string, uint16_t>> peers;
+struct ServerConfig {
+    std::string host             = "127.0.0.1";
+    uint16_t    port             = 9000;   // client-facing port
+    int         num_threads      = 4;
+    std::string data_dir         = "data";
+    size_t      cache_size       = 1000;
+    int         accept_timeout_ms = 1000;
+    size_t      max_connections  = 1000;
+
+    uint32_t    node_id          = 0;
+    uint16_t    replication_port = 0;
+    distributed::ReadConsistency read_consistency = distributed::ReadConsistency::STALE;
+
+    std::vector<PeerConfig> peers;
 };
 
 class TcpServer {
@@ -75,9 +79,9 @@ class TcpServer {
     std::unique_ptr<StorageEngine> engine_;
     std::unique_ptr<ThreadPool> thread_pool_;
 
-    // Distributed replication
-    std::unique_ptr<distributed::Leader> leader_;
-    std::unique_ptr<distributed::Follower> follower_;
+    // Unified Raft node — handles leader election, log replication, and
+    // heartbeats.  Replaces the old separate Leader / Follower instances.
+    std::unique_ptr<distributed::RaftNode> raft_node_;
 
     int server_fd_ = -1;
     std::atomic<bool> running_{false};

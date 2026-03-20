@@ -13,6 +13,7 @@ namespace distributed {
 RaftNode::RaftNode(const ReplicationConfig &config, const std::string &data_dir)
     : config_(config),
       persistence_(data_dir),
+      cluster_persistence_(data_dir),
       rpc_(config.peers),
       rng_(std::random_device{}()) {
 
@@ -32,6 +33,9 @@ RaftNode::~RaftNode() {
 // ── public API ──────────────────────────────────────────────────────────────
 
 void RaftNode::start() {
+    // Persist peer list so a restarted node can rejoin without manual config.
+    cluster_persistence_.save(config_.peers);
+
     // Connect outbound RPC channels to peers.
     rpc_.connectToPeers();
 

@@ -1,7 +1,6 @@
 #include "tcp_server.h"
+#include "cluster_persistence.h"
 #include "connection_handler.h"
-#include "follower.h"
-#include "leader.h"
 #include "replication_types.h"
 
 #include <arpa/inet.h>
@@ -12,21 +11,21 @@
 
 #include <cerrno>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <stdexcept>
 
 namespace kv {
 
+// ── ThreadPool ───────────────────────────────────────────────────────────────
+
 ThreadPool::ThreadPool(size_t num_threads) {
     workers_.reserve(num_threads);
-    for (size_t i = 0; i < num_threads; ++i) {
+    for (size_t i = 0; i < num_threads; ++i)
         workers_.emplace_back(&ThreadPool::workerLoop, this);
-    }
 }
 
-ThreadPool::~ThreadPool() {
-    shutdown();
-}
+ThreadPool::~ThreadPool() { shutdown(); }
 
 void ThreadPool::submit(std::function<void()> task) {
     {
@@ -43,17 +42,11 @@ void ThreadPool::submit(std::function<void()> task) {
 void ThreadPool::shutdown() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (shutdown_.exchange(true)) {
-            return;
-        }
+        if (shutdown_.exchange(true)) return;
     }
     cv_.notify_all();
-
-    for (auto &worker : workers_) {
-        if (worker.joinable()) {
-            worker.join();
-        }
-    }
+    for (auto &w : workers_)
+        if (w.joinable()) w.join();
 }
 
 // cppcheck-suppress unusedFunction
@@ -68,21 +61,15 @@ void ThreadPool::workerLoop() {
         {
             std::unique_lock<std::mutex> lock(mutex_);
             cv_.wait(lock, [this] { return shutdown_.load() || !tasks_.empty(); });
-
-            if (shutdown_.load() && tasks_.empty()) {
-                return;
-            }
-
+            if (shutdown_.load() && tasks_.empty()) return;
             if (!tasks_.empty()) {
                 task = std::move(tasks_.front());
                 tasks_.pop();
             }
         }
-
         if (task) {
-            try {
-                task();
-            } catch (const std::exception &e) {
+            try { task(); }
+            catch (const std::exception &e) {
                 std::cerr << "[ThreadPool] Task exception: " << e.what() << std::endl;
             } catch (...) {
                 std::cerr << "[ThreadPool] Unknown task exception" << std::endl;
@@ -91,149 +78,134 @@ void ThreadPool::workerLoop() {
     }
 }
 
-TcpServer::TcpServer(const ServerConfig &config) : config_(config), thread_pool_(std::make_unique<ThreadPool>(config.num_threads)) {
+// ── TcpServer ────────────────────────────────────────────────────────────────
 
-    // Initialize storage engine
+TcpServer::TcpServer(const ServerConfig &config)
+    : config_(config),
+      thread_pool_(std::make_unique<ThreadPool>(config.num_threads)) {
+
+    // Ensure data directory exists.
+    std::filesystem::create_directories(config_.data_dir);
+
+    // Initialize storage engine.
     engine_ = std::make_unique<StorageEngine>(config_.data_dir, config_.cache_size);
-    std::cout << "[Server] Storage engine initialized with data directory: " << config_.data_dir << std::endl;
+    std::cout << "[Server] Storage engine initialized: " << config_.data_dir << std::endl;
 
-    // Initialize distributed layer if configured
-    if (config_.node_id > 0 && !config_.role.empty()) {
-        distributed::ReplicationConfig repl_config;
-        repl_config.node_id = config_.node_id;
-        repl_config.host = config_.host;
-        repl_config.replication_port = config_.replication_port;
+    // Build distributed::ReplicationConfig from ServerConfig.
+    if (config_.node_id > 0 && config_.replication_port > 0) {
+        distributed::ReplicationConfig repl;
+        repl.node_id          = config_.node_id;
+        repl.host             = config_.host;
+        repl.replication_port = config_.replication_port;
+        repl.client_port      = config_.port;
+        repl.read_consistency = config_.read_consistency;
 
-        // Build peer list
-        for (const auto &[host, port] : config_.peers) {
-            distributed::PeerInfo peer;
-            peer.host = host;
-            peer.port = port;
-            peer.socket_fd = -1;
-            peer.connected = false;
-            repl_config.peers.push_back(peer);
-            std::cout << "[Server] Added peer: " << host << ":" << port << std::endl; // ADD THIS
+        // If no peers were supplied in the config file, try the persisted list.
+        std::vector<PeerConfig> peer_source = config_.peers;
+        if (peer_source.empty()) {
+            distributed::ClusterPersistence cp(config_.data_dir);
+            auto loaded = cp.load();
+            if (!loaded.empty()) {
+                std::cout << "[Server] No peers in config; using persisted peer list ("
+                          << loaded.size() << " peer(s))" << std::endl;
+                for (const auto &p : loaded) {
+                    PeerConfig pc;
+                    pc.node_id          = p.node_id;
+                    pc.host             = p.host;
+                    pc.replication_port = p.port;
+                    pc.client_port      = p.client_port;
+                    peer_source.push_back(pc);
+                }
+            }
         }
 
-        if (config_.role == "leader") {
-            repl_config.role = distributed::NodeRole::LEADER;
-            leader_ = std::make_unique<distributed::Leader>(repl_config);
-
-            leader_->setApplyCallback([this](const distributed::LogEntry &entry) { applyLogEntry(entry); });
-
-            std::cout << "[Server] Initialized as LEADER" << std::endl;
-
-        } else if (config_.role == "follower") {
-            repl_config.role = distributed::NodeRole::FOLLOWER;
-            follower_ = std::make_unique<distributed::Follower>(repl_config);
-
-            follower_->setApplyCallback([this](const distributed::LogEntry &entry) { applyLogEntry(entry); });
-
-            std::cout << "[Server] Initialized as FOLLOWER" << std::endl;
+        for (const auto &p : peer_source) {
+            distributed::PeerInfo pi;
+            pi.node_id      = p.node_id;
+            pi.host         = p.host;
+            pi.port         = p.replication_port;
+            pi.client_port  = p.client_port;
+            pi.socket_fd    = -1;
+            pi.connected    = false;
+            repl.peers.push_back(pi);
+            std::cout << "[Server] Peer " << p.node_id << ": "
+                      << p.host << "  repl=" << p.replication_port
+                      << "  client=" << p.client_port << std::endl;
         }
+
+        raft_node_ = std::make_unique<distributed::RaftNode>(repl, config_.data_dir);
+        raft_node_->setApplyCallback(
+            [this](const distributed::LogEntry &e) { applyLogEntry(e); });
+
+        std::cout << "[Server] RaftNode initialized (node_id=" << config_.node_id << ")" << std::endl;
     } else {
-        std::cout << "[Server] Running in standalone mode" << std::endl;
+        std::cout << "[Server] Running in standalone mode (no node_id / replication_port)" << std::endl;
     }
 }
 
-TcpServer::~TcpServer() {
-    shutdown();
-}
+TcpServer::~TcpServer() { shutdown(); }
 
 void TcpServer::setSocketTimeout(int fd, int timeout_ms) {
     struct timeval tv;
-    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_sec  = timeout_ms / 1000;
     tv.tv_usec = (timeout_ms % 1000) * 1000;
-
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
 // cppcheck-suppress unusedFunction
-StorageEngine &TcpServer::engine() {
-    return *engine_;
-}
+StorageEngine &TcpServer::engine() { return *engine_; }
 
 // cppcheck-suppress unusedFunction
-size_t TcpServer::activeConnections() const {
-    return active_connections_.load();
-}
+size_t TcpServer::activeConnections() const { return active_connections_.load(); }
 
 void TcpServer::run() {
-    // Create client socket
     server_fd_ = socket(AF_INET, SOCK_STREAM, 0);
-    if (server_fd_ < 0) {
+    if (server_fd_ < 0)
         throw std::runtime_error("Failed to create socket: " + std::string(strerror(errno)));
-    }
 
     int opt = 1;
-    if (setsockopt(server_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
-        close(server_fd_);
-        throw std::runtime_error("Failed to set SO_REUSEADDR: " + std::string(strerror(errno)));
-    }
-
+    setsockopt(server_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
     setSocketTimeout(server_fd_, config_.accept_timeout_ms);
 
     struct sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(config_.port);
-
+    addr.sin_port   = htons(config_.port);
     if (inet_pton(AF_INET, config_.host.c_str(), &addr.sin_addr) <= 0) {
         close(server_fd_);
         throw std::runtime_error("Invalid address: " + config_.host);
     }
-
     if (bind(server_fd_, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) < 0) {
         close(server_fd_);
         throw std::runtime_error("Failed to bind: " + std::string(strerror(errno)));
     }
-
     if (listen(server_fd_, SOMAXCONN) < 0) {
         close(server_fd_);
         throw std::runtime_error("Failed to listen: " + std::string(strerror(errno)));
     }
 
     running_.store(true);
-
     std::cout << "[Server] Listening on " << config_.host << ":" << config_.port << std::endl;
 
-    // Start distributed layer
-    if (leader_) {
-        leader_->start();
-    }
-    if (follower_) {
-        follower_->start();
-    }
+    if (raft_node_) raft_node_->start();
 
     std::cout << "[Server] Ready to accept connections" << std::endl;
-
     acceptLoop();
 }
 
 void TcpServer::shutdown() {
-    if (!running_.exchange(false)) {
-        return;
-    }
+    if (!running_.exchange(false)) return;
 
     std::cout << "[Server] Shutting down..." << std::endl;
 
-    // Stop distributed layer
-    if (leader_) {
-        leader_->stop();
-    }
-    if (follower_) {
-        follower_->stop();
-    }
+    if (raft_node_) raft_node_->stop();
 
     if (server_fd_ >= 0) {
         ::shutdown(server_fd_, SHUT_RDWR);
         close(server_fd_);
         server_fd_ = -1;
     }
-
-    if (thread_pool_) {
-        thread_pool_->shutdown();
-    }
+    if (thread_pool_) thread_pool_->shutdown();
 
     std::cout << "[Server] Shutdown complete" << std::endl;
 }
@@ -242,14 +214,11 @@ void TcpServer::acceptLoop() {
     while (running_.load()) {
         struct sockaddr_in client_addr{};
         socklen_t client_len = sizeof(client_addr);
-
-        int client_fd = accept(server_fd_, reinterpret_cast<struct sockaddr *>(&client_addr), &client_len);
-
+        int client_fd = accept(server_fd_,
+                               reinterpret_cast<struct sockaddr *>(&client_addr), &client_len);
         if (client_fd < 0) {
-            if (!running_.load())
-                break;
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
-                continue;
+            if (!running_.load()) break;
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
             std::cerr << "[Server] Accept failed: " << strerror(errno) << std::endl;
             continue;
         }
@@ -262,11 +231,9 @@ void TcpServer::acceptLoop() {
 
         setSocketTimeout(client_fd, 30000);
         active_connections_++;
-
         thread_pool_->submit([this, client_fd]() {
-            try {
-                handleClient(client_fd);
-            } catch (const std::exception &e) {
+            try { handleClient(client_fd); }
+            catch (const std::exception &e) {
                 std::cerr << "[Server] Client handler exception: " << e.what() << std::endl;
             }
             close(client_fd);
@@ -283,46 +250,62 @@ void TcpServer::handleClient(int client_fd) {
 
 Response TcpServer::executeCommand(const Request &req) {
     try {
-        if (follower_ && (req.type == CommandType::PUT || req.type == CommandType::DELETE)) {
-            return Response::error("NOT_LEADER - Write to leader at port 9000");
-        }
-        // If we're a leader, replicate writes
-        if (leader_) {
-            if (req.type == CommandType::PUT || req.type == CommandType::DELETE) {
-                distributed::LogEntry entry;
-                entry.term = 0;  // Will be set by leader
-                entry.index = 0; // Will be set by leader
-                entry.op = (req.type == CommandType::PUT) ? distributed::ReplicationOp::PUT : distributed::ReplicationOp::DELETE;
-                entry.key = req.key;
-                entry.value = req.value;
-
-                if (!leader_->replicate(entry)) {
-                    std::cerr << "[Server] Warning: Replication failed" << std::endl;
+        // ── writes ────────────────────────────────────────────────────────────
+        if (req.type == CommandType::PUT || req.type == CommandType::DELETE) {
+            if (!raft_node_) {
+                // Standalone mode: apply directly.
+                if (req.type == CommandType::PUT) {
+                    return engine_->put(req.key, req.value)
+                        ? Response::ok("STORED") : Response::error("STORE_FAILED");
+                } else {
+                    return engine_->del(req.key)
+                        ? Response::ok("DELETED") : Response::error("DELETE_FAILED");
                 }
             }
+
+            if (raft_node_->role() != distributed::NodeRole::LEADER) {
+                std::string lhp = raft_node_->leaderHostPort();
+                std::string msg = lhp.empty() ? "NOT_LEADER unknown" : "NOT_LEADER " + lhp;
+                return Response::error(msg);
+            }
+
+            distributed::LogEntry entry;
+            entry.op    = (req.type == CommandType::PUT)
+                            ? distributed::ReplicationOp::PUT
+                            : distributed::ReplicationOp::DELETE;
+            entry.key   = req.key;
+            entry.value = req.value;
+
+            if (!raft_node_->replicate(std::move(entry)))
+                return Response::error("REPLICATION_FAILED");
+
+            return Response::ok(req.type == CommandType::PUT ? "STORED" : "DELETED");
         }
 
-        // Execute locally
-        switch (req.type) {
-        case CommandType::PUT: {
-            bool success = engine_->put(req.key, req.value);
-            return success ? Response::ok("STORED") : Response::error("STORE_FAILED");
-        }
+        // ── reads ─────────────────────────────────────────────────────────────
+        if (req.type == CommandType::GET) {
+            if (raft_node_ && config_.read_consistency == distributed::ReadConsistency::LINEARIZABLE) {
+                if (raft_node_->role() != distributed::NodeRole::LEADER) {
+                    std::string lhp = raft_node_->leaderHostPort();
+                    std::string msg = lhp.empty() ? "NOT_LEADER unknown" : "NOT_LEADER " + lhp;
+                    return Response::error(msg);
+                }
+                if (!raft_node_->verifyLeadership()) {
+                    std::string lhp = raft_node_->leaderHostPort();
+                    std::string msg = lhp.empty() ? "NOT_LEADER unknown" : "NOT_LEADER " + lhp;
+                    return Response::error(msg);
+                }
+            }
 
-        case CommandType::GET: {
             Entry entry;
             bool found = engine_->get(req.key, entry);
-            if (found && entry.type == EntryType::PUT) {
+            if (found && entry.type == EntryType::PUT)
                 return Response::okWithValue(entry.value);
-            }
             return Response::notFound();
         }
 
-        case CommandType::DELETE: {
-            bool success = engine_->del(req.key);
-            return success ? Response::ok("DELETED") : Response::error("DELETE_FAILED");
-        }
-
+        // ── other commands ────────────────────────────────────────────────────
+        switch (req.type) {
         case CommandType::PING:
             return Response::ok("PONG");
 
@@ -330,23 +313,22 @@ Response TcpServer::executeCommand(const Request &req) {
             return Response::ok("BYE");
 
         case CommandType::STATUS: {
-            std::string status = "Node ID: " + std::to_string(config_.node_id) + "\n";
-
-            if (leader_) {
-                status += "Role: LEADER\n";
-                status += "Term: " + std::to_string(leader_->getCurrentTerm()) + "\n";
-                status += "Commit Index: " + std::to_string(leader_->getCommitIndex()) + "\n";
-            } else if (follower_) {
-                status += "Role: FOLLOWER\n";
-                status += "Term: " + std::to_string(follower_->getCurrentTerm()) + "\n";
-                status += "Commit Index: " + std::to_string(follower_->getCommitIndex()) + "\n";
+            std::string s = "Node ID: " + std::to_string(config_.node_id) + "\n";
+            if (raft_node_) {
+                auto role = raft_node_->role();
+                s += "Role: ";
+                switch (role) {
+                case distributed::NodeRole::LEADER:    s += "LEADER\n";    break;
+                case distributed::NodeRole::FOLLOWER:  s += "FOLLOWER\n";  break;
+                case distributed::NodeRole::CANDIDATE: s += "CANDIDATE\n"; break;
+                }
+                s += "Term: "         + std::to_string(raft_node_->currentTerm()) + "\n";
+                s += "Last Applied: " + std::to_string(raft_node_->lastApplied()) + "\n";
             } else {
-                status += "Role: STANDALONE\n";
+                s += "Role: STANDALONE\n";
             }
-
-            status += "Active Connections: " + std::to_string(active_connections_.load());
-
-            return Response::okWithValue(status);
+            s += "Active Connections: " + std::to_string(active_connections_.load());
+            return Response::okWithValue(s);
         }
 
         default:
@@ -359,20 +341,16 @@ Response TcpServer::executeCommand(const Request &req) {
 }
 
 void TcpServer::applyLogEntry(const distributed::LogEntry &entry) {
-    std::cout << "[Server] Applying entry index=" << entry.index << std::endl;
-
+    std::cout << "[Server] Applying entry index=" << entry.index
+              << " op=" << (entry.op == distributed::ReplicationOp::PUT ? "PUT" : "DELETE")
+              << " key=" << entry.key << std::endl;
     try {
-        switch (entry.op) {
-        case distributed::ReplicationOp::PUT:
+        if (entry.op == distributed::ReplicationOp::PUT)
             engine_->put(entry.key, entry.value);
-            break;
-
-        case distributed::ReplicationOp::DELETE:
+        else
             engine_->del(entry.key);
-            break;
-        }
     } catch (const std::exception &e) {
-        std::cerr << "[Server] Failed to apply: " << e.what() << std::endl;
+        std::cerr << "[Server] Failed to apply entry: " << e.what() << std::endl;
     }
 }
 

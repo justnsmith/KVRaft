@@ -1,6 +1,5 @@
 node:
   id: 1
-  role: "leader"
 
 server:
   host: "0.0.0.0"
@@ -9,12 +8,17 @@ server:
 
 replication:
   port: 9100
+  read_consistency: "stale"
 
 peers:
-  - host: "kv-node-2"
-    port: 9101
-  - host: "kv-node-3"
-    port: 9102
+  - node_id: 2
+    host: "kv-node-2"
+    replication_port: 9101
+    client_port: 9001
+  - node_id: 3
+    host: "kv-node-3"
+    replication_port: 9102
+    client_port: 9002
 
 storage:
   data_dir: "/app/data"

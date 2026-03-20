@@ -16,6 +16,7 @@ set(DISTRIBUTED_SOURCES
     failure/heartbeat.cpp
     membership/node_registry.cpp
     persistence/raft_persistence.cpp
+    persistence/cluster_persistence.cpp
     server/tcp_server.cpp
 )
 

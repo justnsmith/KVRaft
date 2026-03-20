@@ -1,6 +1,8 @@
 #include "config_parser.h"
 
-std::optional<kv::ServerConfig> kv::ConfigParser::load(const std::string &filepath) {
+namespace kv {
+
+std::optional<ServerConfig> ConfigParser::load(const std::string &filepath) {
     std::ifstream file(filepath);
     if (!file.is_open()) {
         std::cerr << "[ConfigParser] Failed to open: " << filepath << std::endl;
@@ -9,147 +11,139 @@ std::optional<kv::ServerConfig> kv::ConfigParser::load(const std::string &filepa
 
     ServerConfig config;
     std::unordered_map<std::string, std::string> values;
-    std::vector<std::pair<std::string, uint16_t>> peers;
 
-    std::string currentSection;
+    std::string current_section;
+    bool        in_peers     = false;
+    bool        in_list_item = false;
+
+    // Fields accumulated for the peer currently being parsed.
+    uint32_t    peer_node_id   = 0;
+    std::string peer_host;
+    uint16_t    peer_repl_port = 0;
+    uint16_t    peer_cli_port  = 0;
+
+    auto flush_peer = [&]() {
+        if (!peer_host.empty() && peer_repl_port != 0) {
+            PeerConfig p;
+            p.node_id          = peer_node_id;
+            p.host             = peer_host;
+            p.replication_port = peer_repl_port;
+            p.client_port      = peer_cli_port;
+            config.peers.push_back(p);
+        }
+        peer_node_id   = 0;
+        peer_host.clear();
+        peer_repl_port = 0;
+        peer_cli_port  = 0;
+    };
+
     std::string line;
-    bool inPeersSection = false;
-    bool inListItem = false;
-
-    std::string peerHost;
-    uint16_t peerPort = 0;
-
     while (std::getline(file, line)) {
         std::string trimmed = trim(line);
+        if (trimmed.empty() || trimmed[0] == '#') continue;
 
-        if (trimmed.empty() || trimmed[0] == '#') {
-            continue;
-        }
+        // Measure indent depth to detect section-level keys.
+        size_t indent = line.find_first_not_of(" \t");
+        if (indent == std::string::npos) indent = 0;
 
-        size_t indent = 0;
-        while (indent < line.size() && (line[indent] == ' ' || line[indent] == '\t')) {
-            indent++;
-        }
+        bool starts_with_dash = (trimmed[0] == '-');
 
-        bool startsWithDash = (trimmed[0] == '-');
-
-        size_t colonPos = trimmed.find(':');
-        if (colonPos == std::string::npos) {
-            continue;
-        }
+        size_t colon = trimmed.find(':');
+        if (colon == std::string::npos) continue;
 
         std::string key, value;
 
-        if (startsWithDash) {
-            // New list item
-            std::string withoutDash = trim(trimmed.substr(1));
-            colonPos = withoutDash.find(':');
-            key = trim(withoutDash.substr(0, colonPos));
-            value = trim(withoutDash.substr(colonPos + 1));
-            inListItem = true;
+        if (starts_with_dash) {
+            // New list item — possibly starts a peer block.
+            std::string rest = trim(trimmed.substr(1));
+            colon = rest.find(':');
+            if (colon == std::string::npos) continue;
+            key   = trim(rest.substr(0, colon));
+            value = trim(rest.substr(colon + 1));
+            in_list_item = true;
         } else {
-            key = trim(trimmed.substr(0, colonPos));
-            value = trim(trimmed.substr(colonPos + 1));
+            key   = trim(trimmed.substr(0, colon));
+            value = trim(trimmed.substr(colon + 1));
         }
 
-        // Remove quotes
-        if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
+        // Strip surrounding quotes.
+        if (value.size() >= 2 && value.front() == '"' && value.back() == '"')
             value = value.substr(1, value.size() - 2);
-        }
 
-        if (!startsWithDash && value.empty() && indent == 0) {
-            // Save pending peer before changing sections
-            if (inPeersSection && !peerHost.empty() && peerPort != 0) {
-                peers.push_back({peerHost, peerPort});
-                peerHost.clear();
-                peerPort = 0;
-            }
-
-            currentSection = key;
-            inPeersSection = (key == "peers");
-            inListItem = false;
+        // Top-level section header (indent 0, no value, no dash).
+        if (!starts_with_dash && value.empty() && indent == 0) {
+            if (in_peers) flush_peer(); // commit last peer before switching
+            current_section = key;
+            in_peers        = (key == "peers");
+            in_list_item    = false;
             continue;
         }
 
-        // Handle peer fields (either starts with dash OR is indented within a list item)
-        if (inPeersSection && (startsWithDash || (inListItem && indent > 2))) {
-            if (key == "host") {
-                // Save previous peer if complete
-                if (!peerHost.empty() && peerPort != 0) {
-                    peers.push_back({peerHost, peerPort});
-                }
-                peerHost = value;
-                peerPort = 0;
-            } else if (key == "port") {
-                peerPort = static_cast<uint16_t>(std::stoi(value));
-                // Complete the peer
-                if (!peerHost.empty()) {
-                    peers.push_back({peerHost, peerPort});
-                    peerHost.clear();
-                    peerPort = 0;
-                }
-            }
+        // Peer list entries.
+        if (in_peers && (starts_with_dash || (in_list_item && indent > 2))) {
+            if (starts_with_dash && in_list_item) flush_peer(); // new peer block
+
+            if      (key == "node_id")          peer_node_id   = static_cast<uint32_t>(std::stoi(value));
+            else if (key == "host")              peer_host      = value;
+            else if (key == "replication_port")  peer_repl_port = static_cast<uint16_t>(std::stoi(value));
+            else if (key == "client_port")       peer_cli_port  = static_cast<uint16_t>(std::stoi(value));
             continue;
         }
 
-        // Regular key-value pairs
-        if (!currentSection.empty() && !inPeersSection) {
-            std::string fullKey = currentSection + "." + key;
-            values[fullKey] = value;
+        // Regular key-value pair under a named section.
+        if (!current_section.empty() && !in_peers) {
+            values[current_section + "." + key] = value;
         }
 
-        // Reset list item flag if we hit a new section-level key
-        if (indent == 0 && !startsWithDash) {
-            inListItem = false;
-        }
+        if (indent == 0 && !starts_with_dash) in_list_item = false;
     }
 
-    // Save final peer
-    if (!peerHost.empty() && peerPort != 0) {
-        peers.push_back({peerHost, peerPort});
+    if (in_peers) flush_peer(); // commit the final peer
+
+    // ── map parsed values into ServerConfig ──────────────────────────────────
+
+    auto get = [&](const std::string &k) -> std::optional<std::string> {
+        auto it = values.find(k);
+        if (it == values.end()) return std::nullopt;
+        return it->second;
+    };
+
+    if (auto v = get("server.host"))    config.host        = *v;
+    if (auto v = get("server.port"))    config.port        = static_cast<uint16_t>(std::stoi(*v));
+    if (auto v = get("server.threads")) config.num_threads = std::stoi(*v);
+
+    if (auto v = get("storage.data_dir"))   config.data_dir   = *v;
+    if (auto v = get("storage.cache_size")) config.cache_size = static_cast<size_t>(std::stoi(*v));
+
+    if (auto v = get("node.id"))  config.node_id = static_cast<uint32_t>(std::stoi(*v));
+
+    if (auto v = get("replication.port"))
+        config.replication_port = static_cast<uint16_t>(std::stoi(*v));
+
+    if (auto v = get("replication.read_consistency")) {
+        if (*v == "linearizable")
+            config.read_consistency = distributed::ReadConsistency::LINEARIZABLE;
+        // else leave as STALE (default)
     }
 
-    // Parse config values
-    if (auto it = values.find("server.host"); it != values.end()) {
-        config.host = it->second;
-    }
-    if (auto it = values.find("server.port"); it != values.end()) {
-        config.port = static_cast<uint16_t>(std::stoi(it->second));
-    }
-    if (auto it = values.find("server.threads"); it != values.end()) {
-        config.num_threads = static_cast<size_t>(std::stoi(it->second));
-    }
-    if (auto it = values.find("storage.data_dir"); it != values.end()) {
-        config.data_dir = it->second;
-    }
-    if (auto it = values.find("storage.cache_size"); it != values.end()) {
-        config.cache_size = static_cast<size_t>(std::stoi(it->second));
-    }
-    if (auto it = values.find("node.id"); it != values.end()) {
-        config.node_id = static_cast<uint32_t>(std::stoi(it->second));
-    }
-    if (auto it = values.find("node.role"); it != values.end()) {
-        config.role = it->second;
-    }
-    if (auto it = values.find("replication.port"); it != values.end()) {
-        config.replication_port = static_cast<uint16_t>(std::stoi(it->second));
-    }
+    // ── log summary ──────────────────────────────────────────────────────────
 
-    config.peers = peers;
-
-    std::cout << "[ConfigParser] Loaded node " << config.node_id << " (" << config.role << ") with " << peers.size() << " peers"
-              << std::endl;
-    for (const auto &[host, port] : peers) {
-        std::cout << "[ConfigParser]   Peer: " << host << ":" << port << std::endl;
+    std::cout << "[ConfigParser] Loaded node " << config.node_id
+              << " with " << config.peers.size() << " peer(s)" << std::endl;
+    for (const auto &p : config.peers) {
+        std::cout << "[ConfigParser]   Peer " << p.node_id << ": "
+                  << p.host << "  repl=" << p.replication_port
+                  << "  client=" << p.client_port << std::endl;
     }
 
     return config;
 }
 
-std::string kv::ConfigParser::trim(const std::string &s) {
+std::string ConfigParser::trim(const std::string &s) {
     size_t start = s.find_first_not_of(" \t\r\n");
-    if (start == std::string::npos)
-        return "";
+    if (start == std::string::npos) return "";
     size_t end = s.find_last_not_of(" \t\r\n");
     return s.substr(start, end - start + 1);
 }
+
+} // namespace kv
