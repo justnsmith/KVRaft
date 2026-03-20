@@ -46,6 +46,9 @@ class RaftNode {
 
     void setApplyCallback(ApplyCallback cb);
 
+    // Index of the highest log entry applied to the state machine (thread-safe).
+    uint64_t lastApplied() const;
+
     // Append entry to the leader's log and replicate to a majority of peers.
     // Blocks until a quorum acks or replication fails (stepped down, network).
     // Returns true when the entry is committed (commit_index advanced to

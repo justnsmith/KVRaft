@@ -825,34 +825,59 @@ void RaftNode::dispatchMessage(int client_fd, const std::string &line) {
     }
 }
 
+// ── accessors ───────────────────────────────────────────────────────────────
+
+uint64_t RaftNode::lastApplied() const {
+    std::lock_guard<std::mutex> lk(raft_mutex_);
+    return volatile_state_.last_applied;
+}
+
 // ── apply loop ──────────────────────────────────────────────────────────────
+//
+// Runs on apply_thread_.  Waits until commit_index advances past last_applied,
+// then drains the delta — applying each entry to the state machine via
+// apply_callback_ — before sleeping again.
+//
+// Invariant maintained: last_applied is only incremented after apply_callback_
+// returns successfully, so a crashed/restarted node will re-apply from the
+// correct point.
 
 void RaftNode::applyLoop() {
     while (!shutdown_) {
         std::unique_lock<std::mutex> lk(raft_mutex_);
+
+        // Wait until there is committed work AND a callback to deliver it to.
+        // Including apply_callback_ in the predicate prevents a busy-spin when
+        // the callback hasn't been registered yet (e.g. during startup races).
         apply_cv_.wait(lk, [this] {
             return shutdown_.load()
-                || volatile_state_.commit_index > volatile_state_.last_applied;
+                || (apply_callback_
+                    && volatile_state_.commit_index > volatile_state_.last_applied);
         });
 
         if (shutdown_) break;
 
-        while (volatile_state_.last_applied < volatile_state_.commit_index) {
+        while (apply_callback_
+               && volatile_state_.last_applied < volatile_state_.commit_index) {
             uint64_t next = volatile_state_.last_applied + 1;
 
             auto it = std::find_if(log_.begin(), log_.end(),
                                    [next](const LogEntry &e) { return e.index == next; });
-            if (it == log_.end()) break;
-
-            if (apply_callback_) {
-                LogEntry entry = *it; // copy under lock
-                lk.unlock();
-                apply_callback_(entry);
-                lk.lock();
-                volatile_state_.last_applied = next;
-            } else {
+            if (it == log_.end()) {
+                // Entry not yet in log (shouldn't happen under normal Raft, but be safe).
                 break;
             }
+
+            LogEntry entry = *it; // copy while holding the lock
+            lk.unlock();
+            apply_callback_(entry); // call engine without holding raft_mutex_
+            lk.lock();
+
+            volatile_state_.last_applied = next;
+
+            std::cout << "[RaftNode " << config_.node_id << "] Applied index="
+                      << next << " op=" << static_cast<int>(entry.op)
+                      << " key=" << entry.key << std::endl;
         }
     }
 }
