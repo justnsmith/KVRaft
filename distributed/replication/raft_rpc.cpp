@@ -159,4 +159,41 @@ std::optional<AppendEntriesReply> RaftRPC::sendAppendEntries(size_t peer_idx, co
     return AppendEntriesReply::deserialize(reply_line.substr(1));
 }
 
+std::optional<InstallSnapshotReply> RaftRPC::sendInstallSnapshot(size_t peer_idx, const InstallSnapshotArgs &args) {
+    if (peer_idx >= peers_.size())
+        return std::nullopt;
+
+    int fd;
+    {
+        std::lock_guard<std::mutex> lock(conn_mutex_);
+        if (peer_fds_[peer_idx] < 0 && !ensureConnectedLocked(peer_idx))
+            return std::nullopt;
+        fd = peer_fds_[peer_idx];
+    }
+
+    std::string msg = frameRaftMessage(RaftMessageType::INSTALL_SNAPSHOT, args.serialize()) + "\n";
+
+    // InstallSnapshot payloads can be large — send in a loop to handle
+    // partial writes from the kernel.
+    size_t total_sent = 0;
+    while (total_sent < msg.size()) {
+        ssize_t n = ::send(fd, msg.data() + total_sent, msg.size() - total_sent, 0);
+        if (n <= 0) {
+            std::lock_guard<std::mutex> lock(conn_mutex_);
+            closePeerLocked(peer_idx);
+            return std::nullopt;
+        }
+        total_sent += static_cast<size_t>(n);
+    }
+
+    std::string reply_line = recvLine(fd);
+    if (reply_line.empty() || peekRaftMessageType(reply_line) != RaftMessageType::INSTALL_SNAPSHOT_REPLY) {
+        std::lock_guard<std::mutex> lock(conn_mutex_);
+        closePeerLocked(peer_idx);
+        return std::nullopt;
+    }
+
+    return InstallSnapshotReply::deserialize(reply_line.substr(1));
+}
+
 } // namespace distributed

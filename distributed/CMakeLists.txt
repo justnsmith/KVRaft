@@ -17,6 +17,7 @@ set(DISTRIBUTED_SOURCES
     membership/node_registry.cpp
     persistence/raft_persistence.cpp
     persistence/cluster_persistence.cpp
+    persistence/snapshot.cpp
     server/tcp_server.cpp
 )
 
@@ -45,6 +46,7 @@ add_executable(kv_distributed_tests
     tests/test_raft_vote.cpp
     tests/test_raft_append_entries.cpp
     tests/test_raft_serialization.cpp
+    tests/test_raft_snapshot.cpp
 )
 
 target_include_directories(kv_distributed_tests

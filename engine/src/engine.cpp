@@ -532,6 +532,59 @@ void StorageEngine::clearData() {
     }
 }
 
+std::map<std::string, std::string> StorageEngine::createSnapshot() const {
+    // Scan the entire keyspace.  The maximum possible key is bounded by a
+    // string of 0xFF bytes long enough to exceed any practical key.
+    return scan("", std::string(1024, '\xff'));
+}
+
+void StorageEngine::installSnapshot(const std::map<std::string, std::string> &data) {
+    // 1. Clear in-memory state.
+    memtable_.clear();
+    std::atomic_store(&immutable_memtable_, std::shared_ptr<MemTable>(nullptr));
+
+    cacheAllShardsClear();
+
+    // 2. Reset SSTable version to empty.
+    auto freshVersion = std::make_shared<TableVersion>();
+    freshVersion->levels.resize(4);
+    version_manager_.installVersion(freshVersion);
+
+    // 3. Remove SSTable files on disk.
+    try {
+        std::filesystem::remove_all(data_dir_ + "/sstables");
+        std::filesystem::create_directories(data_dir_ + "/sstables");
+    } catch (const std::filesystem::filesystem_error &) {}
+
+    // 4. Reset WAL (truncate the log file).
+    wal_.syncFlush();
+
+    // 5. Reset counters.
+    {
+        std::lock_guard<std::mutex> lock(metadata_mutex_);
+        flush_counter_ = 0;
+        seq_number_ = 1;
+    }
+
+    // 6. Insert all snapshot data into the memtable directly.
+    //    This bypasses the write queue — safe because installSnapshot is
+    //    called on followers where external writes are rejected.
+    for (const auto &[key, value] : data) {
+        uint64_t seq;
+        {
+            std::lock_guard<std::mutex> lock(metadata_mutex_);
+            seq = seq_number_++;
+        }
+        memtable_.put(key, value, seq);
+    }
+
+    // 7. Flush to SSTable so the data is durable.
+    // Use the public flush() method which triggers the flush thread.
+    if (memtable_.getSize() > 0) {
+        flush();
+    }
+}
+
 void StorageEngine::scheduleCompaction() {
     compaction_needed_.store(true, std::memory_order_release);
     compaction_cv_.notify_one();

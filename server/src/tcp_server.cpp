@@ -136,6 +136,9 @@ TcpServer::TcpServer(const ServerConfig &config)
         raft_node_ = std::make_unique<distributed::RaftNode>(repl, config_.data_dir);
         raft_node_->setApplyCallback(
             [this](const distributed::LogEntry &e) { applyLogEntry(e); });
+        raft_node_->setSnapshotCallbacks(
+            [this]() { return engine_->createSnapshot(); },
+            [this](const std::map<std::string, std::string> &data) { engine_->installSnapshot(data); });
 
         std::cout << "[Server] RaftNode initialized (node_id=" << config_.node_id << ")" << std::endl;
     } else {

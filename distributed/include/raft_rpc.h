@@ -47,6 +47,10 @@ class RaftRPC {
     // Returns nullopt on I/O error, timeout, or unexpected reply type.
     std::optional<AppendEntriesReply> sendAppendEntries(size_t peer_idx, const AppendEntriesArgs &args);
 
+    // Send an InstallSnapshot RPC (full state transfer) to peers_[peer_idx].
+    // Returns nullopt on I/O error, timeout, or unexpected reply type.
+    std::optional<InstallSnapshotReply> sendInstallSnapshot(size_t peer_idx, const InstallSnapshotArgs &args);
+
   private:
     const std::vector<PeerInfo> &peers_;
     std::vector<int> peer_fds_; // parallel to peers_; -1 = disconnected

@@ -5,10 +5,12 @@
 #include "raft_persistence.h"
 #include "raft_rpc.h"
 #include "replication_types.h"
+#include "snapshot.h"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <random>
 #include <thread>
@@ -31,6 +33,14 @@ class RaftNode {
   public:
     using ApplyCallback = std::function<void(const LogEntry &)>;
 
+    // Callback to capture the current state-machine state as a KV map.
+    // Called by the leader when creating a snapshot for log compaction.
+    using SnapshotCreateCallback = std::function<std::map<std::string, std::string>()>;
+
+    // Callback to replace the state-machine state with a snapshot.
+    // Called on a follower when it receives an InstallSnapshot RPC.
+    using SnapshotInstallCallback = std::function<void(const std::map<std::string, std::string> &)>;
+
     explicit RaftNode(const ReplicationConfig &config,
                       const std::string &data_dir);
     ~RaftNode();
@@ -46,9 +56,15 @@ class RaftNode {
     uint32_t nodeId() const { return config_.node_id; }
 
     void setApplyCallback(ApplyCallback cb);
+    void setSnapshotCallbacks(SnapshotCreateCallback create_cb,
+                              SnapshotInstallCallback install_cb);
 
     // Index of the highest log entry applied to the state machine (thread-safe).
     uint64_t lastApplied() const;
+
+    // Snapshot metadata accessors (thread-safe).
+    uint64_t lastSnapshotIndex() const;
+    uint64_t lastSnapshotTerm() const;
 
     // Returns "host:client_port" of the current leader so clients can redirect.
     // Returns "" when this node is the leader or the leader is unknown.
@@ -73,6 +89,13 @@ class RaftNode {
     // Called by the inbound RPC listener when a RequestVote arrives.
     RequestVoteReply handleRequestVote(const RequestVoteArgs &args);
 
+    // Called by the inbound RPC listener when an InstallSnapshot arrives.
+    InstallSnapshotReply handleInstallSnapshot(const InstallSnapshotArgs &args);
+
+    // Manually trigger a snapshot at the current last_applied index.
+    // Primarily useful for testing.
+    void takeSnapshot();
+
   private:
     // --- configuration -----------------------------------------------------
     ReplicationConfig config_;
@@ -88,9 +111,14 @@ class RaftNode {
 
     std::vector<LogEntry> log_;
 
+    // --- snapshot state (protected by raft_mutex_) -------------------------
+    uint64_t last_snapshot_index_{0}; // last log entry included in snapshot
+    uint64_t last_snapshot_term_{0};  // term of last_snapshot_index_
+
     // --- persistence -------------------------------------------------------
     RaftPersistence     persistence_;
     ClusterPersistence  cluster_persistence_;
+    SnapshotManager     snapshot_manager_;
 
     // --- RPC client --------------------------------------------------------
     RaftRPC rpc_;
@@ -110,6 +138,7 @@ class RaftNode {
     static constexpr int kElectionTimeoutMaxMs  = 300;
     static constexpr int kHeartbeatIntervalMs   = 50;
     static constexpr int kMaxReplicateRetries   = 10;
+    static constexpr uint64_t kSnapshotThreshold = 10000;
 
     // --- inbound listener --------------------------------------------------
     std::thread listener_thread_;
@@ -119,6 +148,8 @@ class RaftNode {
     std::thread apply_thread_;
     std::condition_variable apply_cv_;
     ApplyCallback apply_callback_;
+    SnapshotCreateCallback  snapshot_create_cb_;
+    SnapshotInstallCallback snapshot_install_cb_;
 
     // --- internal helpers --------------------------------------------------
 
@@ -159,6 +190,30 @@ class RaftNode {
     // Increments acks (atomic) when the peer confirms the entry.
     // Must be called without raft_mutex_ held.
     void replicateToPeer(size_t peer_idx, std::atomic<int> &acks);
+
+    // --- snapshot helpers --------------------------------------------------
+
+    // Last log index / term accounting for snapshot state.
+    // Caller must hold raft_mutex_.
+    uint64_t lastLogIndexLocked() const;
+    uint64_t lastLogTermLocked() const;
+
+    // Return the term of the log entry at |index|, checking the snapshot
+    // boundary first.  Returns nullopt if the entry has been compacted away
+    // and is not the snapshot boundary.  Caller must hold raft_mutex_.
+    std::optional<uint64_t> logTermAtLocked(uint64_t index) const;
+
+    // Discard all log entries with index <= snapshot_index.
+    // Caller must hold raft_mutex_.
+    void compactLogLocked(uint64_t snapshot_index);
+
+    // Send the latest snapshot to a lagging peer.
+    // Must be called without raft_mutex_ held.
+    void sendSnapshotToPeer(size_t peer_idx);
+
+    // Take a snapshot at the given index/term, persist it, and compact the log.
+    // Caller must hold raft_mutex_ and pass the entry's index and term.
+    void takeSnapshotLocked(uint64_t index, uint64_t term);
 };
 
 } // namespace distributed

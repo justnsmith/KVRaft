@@ -223,4 +223,49 @@ AppendEntriesReply AppendEntriesReply::deserialize(const std::string &data) {
     return reply;
 }
 
+// ── InstallSnapshotArgs ──────────────────────────────────────────────────────
+
+std::string InstallSnapshotArgs::serialize() const {
+    std::ostringstream oss;
+    oss << term << "|" << leader_id << "|" << last_included_index << "|"
+        << last_included_term << "|" << data.size() << "|" << data;
+    return oss.str();
+}
+
+InstallSnapshotArgs InstallSnapshotArgs::deserialize(const std::string &raw) {
+    InstallSnapshotArgs args;
+    size_t pos = 0;
+
+    auto nextToken = [&]() -> std::string {
+        size_t delim = raw.find('|', pos);
+        if (delim == std::string::npos)
+            throw std::runtime_error("Malformed InstallSnapshotArgs");
+        std::string token = raw.substr(pos, delim - pos);
+        pos = delim + 1;
+        return token;
+    };
+
+    args.term                = std::stoull(nextToken());
+    args.leader_id           = static_cast<uint32_t>(std::stoul(nextToken()));
+    args.last_included_index = std::stoull(nextToken());
+    args.last_included_term  = std::stoull(nextToken());
+
+    size_t data_len          = std::stoull(nextToken());
+    args.data                = raw.substr(pos, data_len);
+
+    return args;
+}
+
+// ── InstallSnapshotReply ─────────────────────────────────────────────────────
+
+std::string InstallSnapshotReply::serialize() const {
+    return std::to_string(term);
+}
+
+InstallSnapshotReply InstallSnapshotReply::deserialize(const std::string &raw) {
+    InstallSnapshotReply reply;
+    reply.term = std::stoull(raw);
+    return reply;
+}
+
 } // namespace distributed

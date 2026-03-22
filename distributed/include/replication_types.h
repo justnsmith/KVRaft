@@ -17,10 +17,12 @@ namespace distributed {
 // ── Raft wire protocol ────────────────────────────────────────────────────────
 
 enum class RaftMessageType : uint8_t {
-    APPEND_ENTRIES       = 1,
-    APPEND_ENTRIES_REPLY = 2,
-    REQUEST_VOTE         = 3,
-    REQUEST_VOTE_REPLY   = 4,
+    APPEND_ENTRIES         = 1,
+    APPEND_ENTRIES_REPLY   = 2,
+    REQUEST_VOTE           = 3,
+    REQUEST_VOTE_REPLY     = 4,
+    INSTALL_SNAPSHOT        = 5,
+    INSTALL_SNAPSHOT_REPLY  = 6,
 };
 
 // Prepend a 1-byte type tag to a serialized Raft payload.
@@ -166,6 +168,32 @@ struct AppendEntriesReply {
 
     std::string serialize() const;
     static AppendEntriesReply deserialize(const std::string &data);
+};
+
+// ── Raft §7 — InstallSnapshot RPC ────────────────────────────────────────────
+
+// Sent by the LEADER to bring a far-behind follower up to date by
+// transferring a point-in-time snapshot of the state machine.  Once
+// installed, the follower discards its entire log up through
+// last_included_index and resumes normal replication from there.
+
+struct InstallSnapshotArgs {
+    uint64_t term;                 // leader's current term
+    uint32_t leader_id;            // so follower can redirect clients
+    uint64_t last_included_index;  // the snapshot replaces all entries up through and including this index
+    uint64_t last_included_term;   // term of last_included_index
+    std::string data;              // serialized snapshot (all KV pairs)
+
+    std::string serialize() const;
+    static InstallSnapshotArgs deserialize(const std::string &data);
+};
+
+// Response from a follower that received (or rejected) a snapshot.
+struct InstallSnapshotReply {
+    uint64_t term;  // receiver's current term, for leader to update itself
+
+    std::string serialize() const;
+    static InstallSnapshotReply deserialize(const std::string &data);
 };
 
 } // namespace distributed

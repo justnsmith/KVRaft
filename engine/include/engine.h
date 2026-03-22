@@ -60,6 +60,17 @@ class StorageEngine {
     void pauseCompaction();
     void resumeCompaction();
 
+    // Snapshot support — used by the Raft layer for log compaction.
+    //
+    // createSnapshot() returns all live key-value pairs (tombstones filtered
+    // out) by scanning the full read path: memtable → immutable → SSTables.
+    //
+    // installSnapshot() replaces the entire engine state with the given set
+    // of KV pairs.  Existing data (memtable, SSTables, WAL) is discarded.
+    // Callers must ensure no concurrent writes are in flight.
+    std::map<std::string, std::string> createSnapshot() const;
+    void installSnapshot(const std::map<std::string, std::string> &data);
+
   private:
     // Core storage components
     std::string data_dir_;

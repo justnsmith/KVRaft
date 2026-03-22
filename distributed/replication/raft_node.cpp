@@ -14,15 +14,28 @@ RaftNode::RaftNode(const ReplicationConfig &config, const std::string &data_dir)
     : config_(config),
       persistence_(data_dir),
       cluster_persistence_(data_dir),
+      snapshot_manager_(data_dir),
       rpc_(config_.peers),   // bind to the owned copy, not the constructor parameter
       rng_(std::random_device{}()) {
 
     // Restore persisted term/vote from the last run (or zero state on first boot).
     persistent_state_ = persistence_.load();
 
+    // Restore snapshot metadata so the node knows where log compaction ended.
+    auto snap_meta = snapshot_manager_.loadMetadata();
+    if (snap_meta) {
+        last_snapshot_index_ = snap_meta->last_included_index;
+        last_snapshot_term_  = snap_meta->last_included_term;
+        // Volatile state starts at the snapshot point — entries before it
+        // are already applied and compacted.
+        volatile_state_.last_applied = last_snapshot_index_;
+        volatile_state_.commit_index = last_snapshot_index_;
+    }
+
     std::cout << "[RaftNode " << config_.node_id << "] Initialized"
               << " term=" << persistent_state_.current_term
               << " votedFor=" << persistent_state_.voted_for
+              << " snapshotIndex=" << last_snapshot_index_
               << std::endl;
 }
 
@@ -119,6 +132,12 @@ void RaftNode::setApplyCallback(ApplyCallback cb) {
     apply_callback_ = std::move(cb);
 }
 
+void RaftNode::setSnapshotCallbacks(SnapshotCreateCallback create_cb,
+                                     SnapshotInstallCallback install_cb) {
+    snapshot_create_cb_  = std::move(create_cb);
+    snapshot_install_cb_ = std::move(install_cb);
+}
+
 std::string RaftNode::leaderHostPort() const {
     std::lock_guard<std::mutex> lk(raft_mutex_);
     if (current_leader_id_ < 0) return "";
@@ -150,11 +169,10 @@ bool RaftNode::verifyLeadership() {
 
             if (next_idx > 1) {
                 uint64_t prev_idx = next_idx - 1;
-                auto pit = std::find_if(log_.begin(), log_.end(),
-                    [prev_idx](const LogEntry &e) { return e.index == prev_idx; });
-                if (pit != log_.end()) {
-                    args[i].prev_log_index = pit->index;
-                    args[i].prev_log_term  = pit->term;
+                auto prev_term = logTermAtLocked(prev_idx);
+                if (prev_term) {
+                    args[i].prev_log_index = prev_idx;
+                    args[i].prev_log_term  = *prev_term;
                 }
             }
             // No entries — pure heartbeat for leadership confirmation.
@@ -331,7 +349,7 @@ void RaftNode::startElection() {
             // Initialise leader volatile state (Raft §5.3).
             // nextIndex[peer] = last log index + 1 (optimistic).
             // matchIndex[peer] = 0 (nothing confirmed yet).
-            uint64_t last_log_index = log_.empty() ? 0 : log_.back().index;
+            uint64_t last_log_index = lastLogIndexLocked();
             leader_state_ = {};
             for (const auto &peer : config_.peers) {
                 leader_state_.next_index[peer.port]  = last_log_index + 1;
@@ -364,14 +382,11 @@ void RaftNode::startElection() {
 }
 
 RequestVoteArgs RaftNode::buildRequestVoteArgsLocked() const {
-    uint64_t last_log_index = log_.empty() ? 0 : log_.back().index;
-    uint64_t last_log_term  = log_.empty() ? 0 : log_.back().term;
-
     return RequestVoteArgs{
         persistent_state_.current_term,
         config_.node_id,
-        last_log_index,
-        last_log_term,
+        lastLogIndexLocked(),
+        lastLogTermLocked(),
     };
 }
 
@@ -404,6 +419,7 @@ void RaftNode::sendHeartbeats() {
     // Each peer gets args built from its own next_index:
     //   • Caught-up peer  → empty entries (true heartbeat, prevents election).
     //   • Laggard peer    → missing entries included (passive log catchup).
+    //   • Far-behind peer → InstallSnapshot sent instead.
     //
     // We do at most one round per heartbeat tick (no retry loop).  If a peer
     // rejects, next_index is backed up by one step and the following tick
@@ -413,6 +429,7 @@ void RaftNode::sendHeartbeats() {
     std::vector<std::optional<AppendEntriesReply>> replies(peer_count);
     std::vector<AppendEntriesArgs> per_peer_args(peer_count);
     std::vector<uint64_t> last_sent_index(peer_count, 0);
+    std::vector<bool> needs_snapshot(peer_count, false);
 
     // Build per-peer args under lock, then release before the network calls.
     {
@@ -423,6 +440,12 @@ void RaftNode::sendHeartbeats() {
             uint32_t peer_port = config_.peers[i].port;
             uint64_t next_idx  = leader_state_.next_index[peer_port];
 
+            // If the peer needs entries we've already compacted, send snapshot.
+            if (last_snapshot_index_ > 0 && next_idx <= last_snapshot_index_) {
+                needs_snapshot[i] = true;
+                continue;
+            }
+
             auto &args        = per_peer_args[i];
             args.term         = persistent_state_.current_term;
             args.leader_id    = config_.node_id;
@@ -431,11 +454,10 @@ void RaftNode::sendHeartbeats() {
             // prev_log_index / prev_log_term from this peer's next_index.
             if (next_idx > 1) {
                 uint64_t prev_idx = next_idx - 1;
-                auto pit = std::find_if(log_.begin(), log_.end(),
-                                        [prev_idx](const LogEntry &e) { return e.index == prev_idx; });
-                if (pit != log_.end()) {
-                    args.prev_log_index = pit->index;
-                    args.prev_log_term  = pit->term;
+                auto prev_term = logTermAtLocked(prev_idx);
+                if (prev_term) {
+                    args.prev_log_index = prev_idx;
+                    args.prev_log_term  = *prev_term;
                 }
             }
 
@@ -453,19 +475,25 @@ void RaftNode::sendHeartbeats() {
     }
 
     for (size_t i = 0; i < peer_count; ++i) {
-        threads.emplace_back([this, i, &per_peer_args, &replies] {
-            replies[i] = rpc_.sendAppendEntries(i, per_peer_args[i]);
-        });
+        if (needs_snapshot[i]) {
+            threads.emplace_back([this, i] {
+                sendSnapshotToPeer(i);
+            });
+        } else {
+            threads.emplace_back([this, i, &per_peer_args, &replies] {
+                replies[i] = rpc_.sendAppendEntries(i, per_peer_args[i]);
+            });
+        }
     }
     for (auto &t : threads) t.join();
 
-    // Process replies under lock.
+    // Process replies under lock (only for peers that got AppendEntries).
     {
         std::lock_guard<std::mutex> lk(raft_mutex_);
         if (role_ != NodeRole::LEADER) return;
 
         for (size_t i = 0; i < peer_count; ++i) {
-            if (!replies[i]) continue;
+            if (needs_snapshot[i] || !replies[i]) continue;
 
             // Step down if any peer has a higher term.
             if (replies[i]->term > persistent_state_.current_term) {
@@ -516,7 +544,7 @@ bool RaftNode::replicate(LogEntry entry) {
         if (role_ != NodeRole::LEADER) return false;
 
         entry.term  = persistent_state_.current_term;
-        entry.index = log_.empty() ? 1 : log_.back().index + 1;
+        entry.index = lastLogIndexLocked() + 1;
         log_.push_back(entry);
 
         entry_index = entry.index;
@@ -584,6 +612,7 @@ void RaftNode::replicateToPeer(size_t peer_idx, std::atomic<int> &acks) {
     for (int attempt = 0; attempt < kMaxReplicateRetries; ++attempt) {
         AppendEntriesArgs args;
         uint64_t last_sent_index = 0;
+        bool need_snapshot = false;
 
         {
             std::lock_guard<std::mutex> lk(raft_mutex_);
@@ -592,6 +621,11 @@ void RaftNode::replicateToPeer(size_t peer_idx, std::atomic<int> &acks) {
             uint32_t peer_port = config_.peers[peer_idx].port;
             uint64_t next_idx  = leader_state_.next_index[peer_port];
 
+            // If peer is too far behind, send snapshot instead.
+            if (last_snapshot_index_ > 0 && next_idx <= last_snapshot_index_) {
+                need_snapshot = true;
+            } else {
+
             args.term         = persistent_state_.current_term;
             args.leader_id    = config_.node_id;
             args.leader_commit = volatile_state_.commit_index;
@@ -599,13 +633,11 @@ void RaftNode::replicateToPeer(size_t peer_idx, std::atomic<int> &acks) {
             // Populate prev_log_index / prev_log_term.
             if (next_idx > 1) {
                 uint64_t prev_idx = next_idx - 1;
-                auto pit = std::find_if(log_.begin(), log_.end(),
-                                        [prev_idx](const LogEntry &e) { return e.index == prev_idx; });
-                if (pit != log_.end()) {
-                    args.prev_log_index = pit->index;
-                    args.prev_log_term  = pit->term;
+                auto prev_term = logTermAtLocked(prev_idx);
+                if (prev_term) {
+                    args.prev_log_index = prev_idx;
+                    args.prev_log_term  = *prev_term;
                 }
-                // If we don't have prev_idx in our log (trimmed), leave as 0.
             }
 
             // Collect all entries from next_idx onward.
@@ -618,6 +650,15 @@ void RaftNode::replicateToPeer(size_t peer_idx, std::atomic<int> &acks) {
             if (!args.entries.empty()) {
                 last_sent_index = args.entries.back().index;
             }
+
+            } // end else (not need_snapshot)
+        }
+
+        if (need_snapshot) {
+            sendSnapshotToPeer(peer_idx);
+            // After snapshot install, peer's next_index is updated.
+            // Re-check on next iteration whether normal replication can proceed.
+            continue;
         }
 
         auto reply = rpc_.sendAppendEntries(peer_idx, args);
@@ -706,36 +747,51 @@ AppendEntriesReply RaftNode::handleAppendEntries(const AppendEntriesArgs &args) 
 
     // §5.3 Log consistency check: verify prev_log_index/prev_log_term.
     if (args.prev_log_index > 0) {
-        auto it = std::find_if(log_.begin(), log_.end(),
-                               [&](const LogEntry &e) { return e.index == args.prev_log_index; });
-
-        if (it == log_.end()) {
-            // We don't have the expected preceding entry at all.
-            // Report the index just past our last entry so the leader can jump there.
-            uint64_t conflict_index = log_.empty() ? 1 : log_.back().index + 1;
-            return {persistent_state_.current_term, false, conflict_index, 0};
-        }
-
-        if (it->term != args.prev_log_term) {
-            // Term mismatch — fast backup: supply the first index of the conflicting term
-            // so the leader can skip the entire bad term in one shot.
-            uint64_t conflict_term  = it->term;
-            uint64_t conflict_index = it->index;
-            for (auto jt = log_.begin(); jt != it; ++jt) {
-                if (jt->term == conflict_term) {
-                    conflict_index = jt->index;
-                    break;
-                }
+        if (args.prev_log_index < last_snapshot_index_) {
+            // The entry is within our snapshot — already committed and applied.
+            // Trust that it's consistent (committed entries match across the
+            // cluster by the Log Matching Property).
+        } else if (args.prev_log_index == last_snapshot_index_) {
+            // At the snapshot boundary — verify term.
+            if (args.prev_log_term != last_snapshot_term_) {
+                return {persistent_state_.current_term, false,
+                        last_snapshot_index_ + 1, last_snapshot_term_};
             }
-            log_.erase(it, log_.end());
-            return {persistent_state_.current_term, false, conflict_index, conflict_term};
+        } else {
+            // prev_log_index is beyond the snapshot — look in our log.
+            auto it = std::find_if(log_.begin(), log_.end(),
+                                   [&](const LogEntry &e) { return e.index == args.prev_log_index; });
+
+            if (it == log_.end()) {
+                // We don't have the expected preceding entry at all.
+                uint64_t conflict_index = lastLogIndexLocked() + 1;
+                return {persistent_state_.current_term, false, conflict_index, 0};
+            }
+
+            if (it->term != args.prev_log_term) {
+                // Term mismatch — fast backup.
+                uint64_t conflict_term  = it->term;
+                uint64_t conflict_index = it->index;
+                for (auto jt = log_.begin(); jt != it; ++jt) {
+                    if (jt->term == conflict_term) {
+                        conflict_index = jt->index;
+                        break;
+                    }
+                }
+                log_.erase(it, log_.end());
+                return {persistent_state_.current_term, false, conflict_index, conflict_term};
+            }
         }
     }
 
     // §5.3 Merge incoming entries into the local log.
-    // Walk entries in order; on a term conflict, truncate and bulk-append the rest.
+    // Skip entries that are already covered by the snapshot.
     for (size_t i = 0; i < args.entries.size(); ++i) {
         const auto &new_entry = args.entries[i];
+
+        // Entries within the snapshot are already applied — skip them.
+        if (new_entry.index <= last_snapshot_index_) continue;
+
         auto it = std::find_if(log_.begin(), log_.end(),
                                [&](const LogEntry &e) { return e.index == new_entry.index; });
         if (it != log_.end()) {
@@ -743,7 +799,8 @@ AppendEntriesReply RaftNode::handleAppendEntries(const AppendEntriesArgs &args) 
                 // Conflict: truncate from here and append all remaining new entries.
                 log_.erase(it, log_.end());
                 for (size_t j = i; j < args.entries.size(); ++j) {
-                    log_.push_back(args.entries[j]);
+                    if (args.entries[j].index > last_snapshot_index_)
+                        log_.push_back(args.entries[j]);
                 }
                 break;
             }
@@ -751,7 +808,8 @@ AppendEntriesReply RaftNode::handleAppendEntries(const AppendEntriesArgs &args) 
         } else {
             // Gap reached: append this entry and all that follow.
             for (size_t j = i; j < args.entries.size(); ++j) {
-                log_.push_back(args.entries[j]);
+                if (args.entries[j].index > last_snapshot_index_)
+                    log_.push_back(args.entries[j]);
             }
             break;
         }
@@ -759,7 +817,7 @@ AppendEntriesReply RaftNode::handleAppendEntries(const AppendEntriesArgs &args) 
 
     // §5.3 Advance commit index if the leader has committed further than us.
     if (args.leader_commit > volatile_state_.commit_index) {
-        uint64_t last_new_index = log_.empty() ? 0 : log_.back().index;
+        uint64_t last_new_index = lastLogIndexLocked();
         volatile_state_.commit_index = std::min(args.leader_commit, last_new_index);
         apply_cv_.notify_all();
     }
@@ -792,8 +850,8 @@ RequestVoteReply RaftNode::handleRequestVote(const RequestVoteArgs &args) {
     // as ours.  "Up-to-date" is defined as:
     //   1. Higher last log term wins, OR
     //   2. Same last log term → higher last log index wins.
-    uint64_t my_last_log_term  = log_.empty() ? 0 : log_.back().term;
-    uint64_t my_last_log_index = log_.empty() ? 0 : log_.back().index;
+    uint64_t my_last_log_term  = lastLogTermLocked();
+    uint64_t my_last_log_index = lastLogIndexLocked();
 
     bool candidate_log_ok =
         (args.last_log_term > my_last_log_term)
@@ -866,7 +924,7 @@ void RaftNode::handleConnection(int client_fd) {
 void RaftNode::dispatchMessage(int client_fd, const std::string &line) {
     auto first_byte = static_cast<uint8_t>(line[0]);
 
-    if (first_byte < 1 || first_byte > 4) {
+    if (first_byte < 1 || first_byte > 6) {
         std::cerr << "[RaftNode] Unknown message type: " << static_cast<int>(first_byte) << std::endl;
         return;
     }
@@ -901,6 +959,19 @@ void RaftNode::dispatchMessage(int client_fd, const std::string &line) {
         break;
     }
 
+    case RaftMessageType::INSTALL_SNAPSHOT: {
+        try {
+            auto args  = InstallSnapshotArgs::deserialize(payload);
+            auto reply = handleInstallSnapshot(args);
+            std::string resp = frameRaftMessage(RaftMessageType::INSTALL_SNAPSHOT_REPLY,
+                                                reply.serialize()) + "\n";
+            send(client_fd, resp.c_str(), resp.size(), 0);
+        } catch (const std::exception &e) {
+            std::cerr << "[RaftNode] InstallSnapshot parse error: " << e.what() << std::endl;
+        }
+        break;
+    }
+
     default:
         std::cerr << "[RaftNode] Unexpected inbound Raft reply type: "
                   << static_cast<int>(first_byte) << std::endl;
@@ -913,6 +984,16 @@ void RaftNode::dispatchMessage(int client_fd, const std::string &line) {
 uint64_t RaftNode::lastApplied() const {
     std::lock_guard<std::mutex> lk(raft_mutex_);
     return volatile_state_.last_applied;
+}
+
+uint64_t RaftNode::lastSnapshotIndex() const {
+    std::lock_guard<std::mutex> lk(raft_mutex_);
+    return last_snapshot_index_;
+}
+
+uint64_t RaftNode::lastSnapshotTerm() const {
+    std::lock_guard<std::mutex> lk(raft_mutex_);
+    return last_snapshot_term_;
 }
 
 // ── apply loop ──────────────────────────────────────────────────────────────
@@ -961,8 +1042,181 @@ void RaftNode::applyLoop() {
             std::cout << "[RaftNode " << config_.node_id << "] Applied index="
                       << next << " op=" << static_cast<int>(entry.op)
                       << " key=" << entry.key << std::endl;
+
+            // §7 Log compaction: trigger a snapshot when enough entries have
+            // accumulated since the last snapshot.
+            if (snapshot_create_cb_
+                && volatile_state_.last_applied - last_snapshot_index_ >= kSnapshotThreshold) {
+                takeSnapshotLocked(next, entry.term);
+            }
         }
     }
+}
+
+// ── snapshot helpers ─────────────────────────────────────────────────────────
+
+uint64_t RaftNode::lastLogIndexLocked() const {
+    return log_.empty() ? last_snapshot_index_ : log_.back().index;
+}
+
+uint64_t RaftNode::lastLogTermLocked() const {
+    return log_.empty() ? last_snapshot_term_ : log_.back().term;
+}
+
+std::optional<uint64_t> RaftNode::logTermAtLocked(uint64_t index) const {
+    if (index == 0) return uint64_t(0);
+    if (index == last_snapshot_index_) return last_snapshot_term_;
+    if (index < last_snapshot_index_) return std::nullopt; // compacted away
+    auto it = std::find_if(log_.begin(), log_.end(),
+                           [index](const LogEntry &e) { return e.index == index; });
+    if (it != log_.end()) return it->term;
+    return std::nullopt;
+}
+
+void RaftNode::compactLogLocked(uint64_t snapshot_index) {
+    // Remove all entries with index <= snapshot_index.
+    auto it = std::find_if(log_.begin(), log_.end(),
+                           [snapshot_index](const LogEntry &e) { return e.index > snapshot_index; });
+    if (it != log_.begin()) {
+        log_.erase(log_.begin(), it);
+    }
+}
+
+void RaftNode::takeSnapshotLocked(uint64_t index, uint64_t term) {
+    if (!snapshot_create_cb_) return;
+    if (index <= last_snapshot_index_) return; // already snapshotted past this
+
+    std::cout << "[RaftNode " << config_.node_id << "] Taking snapshot at index="
+              << index << " term=" << term << std::endl;
+
+    // Capture the state machine — callback invoked without holding the lock
+    // would be ideal, but applyLoop already holds raft_mutex_.  Since the
+    // callback just reads the engine (scan), and the engine uses its own
+    // internal locking, this is safe.
+    auto pairs = snapshot_create_cb_();
+    auto blob  = SnapshotManager::serializeData(pairs);
+
+    snapshot_manager_.save(index, term, blob);
+
+    last_snapshot_index_ = index;
+    last_snapshot_term_  = term;
+    compactLogLocked(index);
+
+    std::cout << "[RaftNode " << config_.node_id << "] Snapshot complete, log size="
+              << log_.size() << std::endl;
+}
+
+void RaftNode::takeSnapshot() {
+    std::lock_guard<std::mutex> lk(raft_mutex_);
+    if (volatile_state_.last_applied == 0) return;
+
+    // Find the term of last_applied.
+    uint64_t index = volatile_state_.last_applied;
+    auto term_opt  = logTermAtLocked(index);
+    uint64_t term  = term_opt.value_or(last_snapshot_term_);
+
+    takeSnapshotLocked(index, term);
+}
+
+void RaftNode::sendSnapshotToPeer(size_t peer_idx) {
+    InstallSnapshotArgs args;
+
+    {
+        std::lock_guard<std::mutex> lk(raft_mutex_);
+        if (role_ != NodeRole::LEADER) return;
+        if (last_snapshot_index_ == 0) return; // no snapshot to send
+
+        args.term                = persistent_state_.current_term;
+        args.leader_id           = config_.node_id;
+        args.last_included_index = last_snapshot_index_;
+        args.last_included_term  = last_snapshot_term_;
+    }
+
+    // Load snapshot data from disk (outside lock).
+    auto data = snapshot_manager_.loadData();
+    if (!data) {
+        std::cerr << "[RaftNode " << config_.node_id
+                  << "] No snapshot data on disk for peer " << peer_idx << std::endl;
+        return;
+    }
+    args.data = std::move(*data);
+
+    std::cout << "[RaftNode " << config_.node_id << "] Sending snapshot to peer "
+              << peer_idx << " (index=" << args.last_included_index
+              << ", " << args.data.size() << " bytes)" << std::endl;
+
+    auto reply = rpc_.sendInstallSnapshot(peer_idx, args);
+    if (!reply) return;
+
+    std::lock_guard<std::mutex> lk(raft_mutex_);
+    if (role_ != NodeRole::LEADER) return;
+
+    if (reply->term > persistent_state_.current_term) {
+        becomeFollowerLocked(reply->term);
+        return;
+    }
+
+    // Update peer's replication state past the snapshot.
+    uint32_t peer_port = config_.peers[peer_idx].port;
+    leader_state_.next_index[peer_port]  = last_snapshot_index_ + 1;
+    leader_state_.match_index[peer_port] = last_snapshot_index_;
+
+    std::cout << "[RaftNode " << config_.node_id << "] Peer " << peer_idx
+              << " snapshot installed, next_index=" << (last_snapshot_index_ + 1) << std::endl;
+}
+
+InstallSnapshotReply RaftNode::handleInstallSnapshot(const InstallSnapshotArgs &args) {
+    std::lock_guard<std::mutex> lk(raft_mutex_);
+
+    // Reject if the sender's term is stale.
+    if (args.term < persistent_state_.current_term) {
+        return {persistent_state_.current_term};
+    }
+
+    // Step down if the term is higher.
+    if (args.term > persistent_state_.current_term || role_ != NodeRole::FOLLOWER) {
+        becomeFollowerLocked(args.term);
+    }
+
+    current_leader_id_ = static_cast<int32_t>(args.leader_id);
+    resetElectionDeadlineLocked();
+    election_cv_.notify_all();
+
+    // If we already have a snapshot at or past this index, skip.
+    if (args.last_included_index <= last_snapshot_index_) {
+        return {persistent_state_.current_term};
+    }
+
+    std::cout << "[RaftNode " << config_.node_id << "] Received snapshot index="
+              << args.last_included_index << " term=" << args.last_included_term
+              << " (" << args.data.size() << " bytes)" << std::endl;
+
+    // Install snapshot into the state machine.
+    if (snapshot_install_cb_) {
+        auto pairs = SnapshotManager::deserializeData(args.data);
+        snapshot_install_cb_(pairs);
+    }
+
+    // Save snapshot to disk.
+    snapshot_manager_.save(args.last_included_index, args.last_included_term, args.data);
+
+    // Update Raft state.
+    last_snapshot_index_ = args.last_included_index;
+    last_snapshot_term_  = args.last_included_term;
+
+    // Discard the entire log — all entries are superseded by the snapshot.
+    log_.clear();
+
+    // Advance volatile state to the snapshot point.
+    volatile_state_.last_applied = args.last_included_index;
+    if (volatile_state_.commit_index < args.last_included_index) {
+        volatile_state_.commit_index = args.last_included_index;
+    }
+
+    std::cout << "[RaftNode " << config_.node_id << "] Snapshot installed, last_applied="
+              << volatile_state_.last_applied << std::endl;
+
+    return {persistent_state_.current_term};
 }
 
 } // namespace distributed
