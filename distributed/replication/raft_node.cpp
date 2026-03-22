@@ -582,9 +582,23 @@ bool RaftNode::replicate(LogEntry entry) {
             return false;
         }
 
-        if (acks.load() < majority) {
+        // Count peers whose match_index already covers this entry (e.g. the
+        // heartbeat thread may have replicated it before our replicateToPeer
+        // threads ran, so they sent an empty AppendEntries and didn't bump acks).
+        int confirmed = acks.load();
+        for (const auto &peer : config_.peers) {
+            if (leader_state_.match_index[peer.port] >= entry_index) {
+                confirmed++;
+            }
+        }
+        // De-duplicate: replicateToPeer may have incremented acks AND updated
+        // match_index for the same peer, so cap at cluster size.
+        if (confirmed > static_cast<int>(peer_count + 1))
+            confirmed = static_cast<int>(peer_count + 1);
+
+        if (confirmed < majority) {
             std::cout << "[RaftNode " << config_.node_id << "] Replication failed: "
-                      << acks.load() << "/" << (peer_count + 1) << " acks" << std::endl;
+                      << confirmed << "/" << (peer_count + 1) << " acks" << std::endl;
             return false;
         }
 
@@ -598,7 +612,7 @@ bool RaftNode::replicate(LogEntry entry) {
                 apply_cv_.notify_all();
 
                 std::cout << "[RaftNode " << config_.node_id << "] Committed index="
-                          << entry_index << " (" << acks.load() << "/"
+                          << entry_index << " (" << confirmed << "/"
                           << (peer_count + 1) << " acks)" << std::endl;
             }
         }

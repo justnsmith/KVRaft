@@ -173,15 +173,6 @@ class ChaosCluster {
         }
         if (!leader) return false;
 
-        // Allow the leader's heartbeat thread time to establish peer
-        // connections after election.  On slow CI runners the first
-        // replicate() can fail because peers haven't connected yet.
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
-
-        // Re-verify leadership after warmup delay.
-        leader = getLeader();
-        if (!leader) return false;
-
         distributed::LogEntry entry;
         entry.op    = distributed::ReplicationOp::PUT;
         entry.key   = key;
