@@ -8,7 +8,12 @@
 
 namespace distributed {
 
-RaftRPC::RaftRPC(const std::vector<PeerInfo> &peers) : peers_(peers), peer_fds_(peers.size(), -1) {}
+RaftRPC::RaftRPC(const std::vector<PeerInfo> &peers) : peers_(peers), peer_fds_(peers.size(), -1) {
+    peer_send_mutexes_.reserve(peers.size());
+    for (size_t i = 0; i < peers.size(); ++i) {
+        peer_send_mutexes_.push_back(std::make_unique<std::mutex>());
+    }
+}
 
 RaftRPC::~RaftRPC() {
     stop();
@@ -104,6 +109,11 @@ std::optional<RequestVoteReply> RaftRPC::sendRequestVote(size_t peer_idx, const 
     if (peer_idx >= peers_.size())
         return std::nullopt;
 
+    // Per-peer send mutex: serialises the send+recv cycle so that concurrent
+    // callers (heartbeat thread vs replicate thread) do not interleave
+    // messages on the same TCP socket.
+    std::lock_guard<std::mutex> send_lock(*peer_send_mutexes_[peer_idx]);
+
     // Grab (or open) the fd under lock, then release before blocking I/O.
     int fd;
     {
@@ -140,6 +150,8 @@ std::optional<AppendEntriesReply> RaftRPC::sendAppendEntries(size_t peer_idx, co
     if (peer_idx >= peers_.size())
         return std::nullopt;
 
+    std::lock_guard<std::mutex> send_lock(*peer_send_mutexes_[peer_idx]);
+
     int fd;
     {
         std::lock_guard<std::mutex> lock(conn_mutex_);
@@ -174,6 +186,8 @@ std::optional<AppendEntriesReply> RaftRPC::sendAppendEntries(size_t peer_idx, co
 std::optional<InstallSnapshotReply> RaftRPC::sendInstallSnapshot(size_t peer_idx, const InstallSnapshotArgs &args) {
     if (peer_idx >= peers_.size())
         return std::nullopt;
+
+    std::lock_guard<std::mutex> send_lock(*peer_send_mutexes_[peer_idx]);
 
     int fd;
     {

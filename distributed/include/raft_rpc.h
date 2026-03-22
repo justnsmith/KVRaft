@@ -3,6 +3,7 @@
 
 #include "replication_types.h"
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <vector>
@@ -19,8 +20,9 @@ namespace distributed {
 //
 // Each send* call is a synchronous, blocking request/reply.  Callers that
 // want concurrency (e.g. sending RequestVote to N peers in parallel) should
-// call from separate threads — each peer has its own fd so concurrent calls
-// to *different* peers are safe without any additional locking.
+// call from separate threads.  Per-peer send mutexes serialise the
+// send+recv cycle, so concurrent calls to the *same* peer (e.g. heartbeat
+// thread vs. replicate thread) are safe and will not interleave messages.
 //
 // This class holds a const reference to the PeerInfo vector (for host/port
 // lookup) and manages its own fds independently of LogShipper, so the two
@@ -56,6 +58,11 @@ class RaftRPC {
     std::vector<int> peer_fds_; // parallel to peers_; -1 = disconnected
     mutable std::mutex conn_mutex_;
     std::atomic<bool> shutdown_{false};
+
+    // Per-peer send mutexes.  Serialises the send+recv cycle for a given
+    // peer so that concurrent callers (heartbeat thread vs. replicate thread)
+    // do not interleave messages on the same TCP socket.
+    std::vector<std::unique_ptr<std::mutex>> peer_send_mutexes_;
 
     // Open a new TCP connection to peers_[idx]. Must be called with conn_mutex_ held.
     // Returns true and sets peer_fds_[idx] on success.
