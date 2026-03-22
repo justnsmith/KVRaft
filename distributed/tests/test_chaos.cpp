@@ -166,21 +166,27 @@ class ChaosCluster {
 
     // Write a key-value pair through the current leader.
     // Returns true if replicated to a majority.
-    bool write(const std::string &key, const std::string &value, int max_retries = 5) {
-        for (int attempt = 0; attempt < max_retries; ++attempt) {
-            auto *leader = getLeader();
-            if (!leader) {
-                leader = waitForLeader(2000);
-                if (!leader) continue;
-            }
-            distributed::LogEntry entry;
-            entry.op    = distributed::ReplicationOp::PUT;
-            entry.key   = key;
-            entry.value = value;
-            if (leader->raft->replicate(entry)) return true;
-            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    bool write(const std::string &key, const std::string &value) {
+        auto *leader = getLeader();
+        if (!leader) {
+            leader = waitForLeader(3000);
         }
-        return false;
+        if (!leader) return false;
+
+        // Allow the leader's heartbeat thread time to establish peer
+        // connections after election.  On slow CI runners the first
+        // replicate() can fail because peers haven't connected yet.
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
+        // Re-verify leadership after warmup delay.
+        leader = getLeader();
+        if (!leader) return false;
+
+        distributed::LogEntry entry;
+        entry.op    = distributed::ReplicationOp::PUT;
+        entry.key   = key;
+        entry.value = value;
+        return leader->raft->replicate(entry);
     }
 
     // Read a key from a specific node's applied state machine.
