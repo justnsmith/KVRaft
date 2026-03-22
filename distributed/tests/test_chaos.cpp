@@ -166,15 +166,21 @@ class ChaosCluster {
 
     // Write a key-value pair through the current leader.
     // Returns true if replicated to a majority.
-    bool write(const std::string &key, const std::string &value) {
-        auto *leader = getLeader();
-        if (!leader) return false;
-
-        distributed::LogEntry entry;
-        entry.op    = distributed::ReplicationOp::PUT;
-        entry.key   = key;
-        entry.value = value;
-        return leader->raft->replicate(entry);
+    bool write(const std::string &key, const std::string &value, int max_retries = 5) {
+        for (int attempt = 0; attempt < max_retries; ++attempt) {
+            auto *leader = getLeader();
+            if (!leader) {
+                leader = waitForLeader(2000);
+                if (!leader) continue;
+            }
+            distributed::LogEntry entry;
+            entry.op    = distributed::ReplicationOp::PUT;
+            entry.key   = key;
+            entry.value = value;
+            if (leader->raft->replicate(entry)) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        }
+        return false;
     }
 
     // Read a key from a specific node's applied state machine.
@@ -739,27 +745,8 @@ static bool test_recovery_from_majority_loss(TestFramework &) {
     // Allow heartbeat cycle to re-establish peer connections.
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
-    // Retry writes — the first attempt may fail while the RPC layer
-    // reconnects, but subsequent attempts should succeed.
-    bool write_ok = false;
-    for (int attempt = 0; attempt < 5; ++attempt) {
-        auto *l = cluster.getLeader();
-        if (!l) {
-            // Re-election may be in progress.
-            l = cluster.waitForLeader(3000);
-            if (!l) continue;
-        }
-        distributed::LogEntry entry;
-        entry.op    = distributed::ReplicationOp::PUT;
-        entry.key   = "after";
-        entry.value = "recovery";
-        if (l->raft->replicate(entry)) {
-            write_ok = true;
-            break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    }
-    ASSERT_TRUE(write_ok, "Write should succeed after quorum restored");
+    ASSERT_TRUE(cluster.write("after", "recovery"),
+                "Write should succeed after quorum restored");
 
     return true;
 }
