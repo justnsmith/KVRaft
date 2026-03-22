@@ -554,71 +554,79 @@ bool RaftNode::replicate(LogEntry entry) {
     std::cout << "[RaftNode " << config_.node_id << "] Replicating entry index="
               << entry_index << " term=" << entry_term << std::endl;
 
-    // Phase 2: send AppendEntries to all peers in parallel.
-    // The leader itself counts as one ack (it already appended locally).
+    // Phase 2+3: send AppendEntries to all peers and check majority.
+    // Retry the send phase (without re-appending) so that connections can
+    // stabilise on slow CI runners.
     size_t peer_count = rpc_.peerCount();
-    int majority = static_cast<int>(peer_count + 1) / 2 + 1; // ⌊(N+1)/2⌋ + 1? No: ⌊N/2⌋+1 where N = cluster size = peer_count+1
-    // Cluster size = peer_count + 1 (leader included). Majority = ⌊cluster/2⌋ + 1.
-    majority = static_cast<int>(peer_count + 1) / 2 + 1;
+    int majority = static_cast<int>(peer_count + 1) / 2 + 1;
 
-    std::atomic<int> acks{1}; // leader already has the entry
+    for (int round = 0; round < kMaxReplicateRetries; ++round) {
+        // Phase 2: send AppendEntries to all peers in parallel.
+        std::atomic<int> acks{1}; // leader already has the entry
 
-    std::vector<std::thread> threads;
-    threads.reserve(peer_count);
-    for (size_t i = 0; i < peer_count; ++i) {
-        threads.emplace_back([this, i, &acks] {
-            replicateToPeer(i, acks);
-        });
-    }
-    for (auto &t : threads) t.join();
-
-    // Phase 3: commit if majority acked.
-    {
-        std::lock_guard<std::mutex> lk(raft_mutex_);
-
-        // Check we're still leader in the same term.
-        if (role_ != NodeRole::LEADER
-            || persistent_state_.current_term != entry_term) {
-            return false;
+        std::vector<std::thread> threads;
+        threads.reserve(peer_count);
+        for (size_t i = 0; i < peer_count; ++i) {
+            threads.emplace_back([this, i, &acks] {
+                replicateToPeer(i, acks);
+            });
         }
+        for (auto &t : threads) t.join();
 
-        // Count peers whose match_index already covers this entry (e.g. the
-        // heartbeat thread may have replicated it before our replicateToPeer
-        // threads ran, so they sent an empty AppendEntries and didn't bump acks).
-        int confirmed = acks.load();
-        for (const auto &peer : config_.peers) {
-            if (leader_state_.match_index[peer.port] >= entry_index) {
-                confirmed++;
+        // Phase 3: commit if majority acked.
+        {
+            std::lock_guard<std::mutex> lk(raft_mutex_);
+
+            // Check we're still leader in the same term.
+            if (role_ != NodeRole::LEADER
+                || persistent_state_.current_term != entry_term) {
+                return false;
             }
-        }
-        // De-duplicate: replicateToPeer may have incremented acks AND updated
-        // match_index for the same peer, so cap at cluster size.
-        if (confirmed > static_cast<int>(peer_count + 1))
-            confirmed = static_cast<int>(peer_count + 1);
 
-        if (confirmed < majority) {
-            std::cout << "[RaftNode " << config_.node_id << "] Replication failed: "
-                      << confirmed << "/" << (peer_count + 1) << " acks" << std::endl;
-            return false;
-        }
-
-        // §5.4.2 Safety: only commit entries from the current term.
-        // (Prior-term entries are committed implicitly when this advances.)
-        if (entry_index > volatile_state_.commit_index) {
-            auto it = std::find_if(log_.begin(), log_.end(),
-                                   [entry_index](const LogEntry &e) { return e.index == entry_index; });
-            if (it != log_.end() && it->term == persistent_state_.current_term) {
-                volatile_state_.commit_index = entry_index;
-                apply_cv_.notify_all();
-
-                std::cout << "[RaftNode " << config_.node_id << "] Committed index="
-                          << entry_index << " (" << confirmed << "/"
-                          << (peer_count + 1) << " acks)" << std::endl;
+            // Count peers whose match_index already covers this entry (e.g. the
+            // heartbeat thread may have replicated it before our replicateToPeer
+            // threads ran, so they sent an empty AppendEntries and didn't bump acks).
+            int confirmed = acks.load();
+            for (const auto &peer : config_.peers) {
+                if (leader_state_.match_index[peer.port] >= entry_index) {
+                    confirmed++;
+                }
             }
+            // De-duplicate: replicateToPeer may have incremented acks AND updated
+            // match_index for the same peer, so cap at cluster size.
+            if (confirmed > static_cast<int>(peer_count + 1))
+                confirmed = static_cast<int>(peer_count + 1);
+
+            if (confirmed >= majority) {
+                // §5.4.2 Safety: only commit entries from the current term.
+                if (entry_index > volatile_state_.commit_index) {
+                    auto it = std::find_if(log_.begin(), log_.end(),
+                                           [entry_index](const LogEntry &e) { return e.index == entry_index; });
+                    if (it != log_.end() && it->term == persistent_state_.current_term) {
+                        volatile_state_.commit_index = entry_index;
+                        apply_cv_.notify_all();
+
+                        std::cout << "[RaftNode " << config_.node_id << "] Committed index="
+                                  << entry_index << " (" << confirmed << "/"
+                                  << (peer_count + 1) << " acks)" << std::endl;
+                    }
+                }
+
+                return volatile_state_.commit_index >= entry_index;
+            }
+
+            std::cout << "[RaftNode " << config_.node_id << "] Replication round " << round
+                      << " failed: " << confirmed << "/" << (peer_count + 1)
+                      << " acks, retrying..." << std::endl;
         }
 
-        return volatile_state_.commit_index >= entry_index;
+        // Brief pause before retrying to let connections stabilise.
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
+
+    std::cout << "[RaftNode " << config_.node_id << "] Replication failed after "
+              << kMaxReplicateRetries << " rounds for index=" << entry_index << std::endl;
+    return false;
 }
 
 void RaftNode::replicateToPeer(size_t peer_idx, std::atomic<int> &acks) {
