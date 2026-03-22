@@ -112,7 +112,17 @@ else
         DIST_RESULT=1
     fi
 
-    if [ $ENGINE_RESULT -ne 0 ] || [ $DIST_RESULT -ne 0 ]; then
+    print_info "Running chaos / fault tolerance tests..."
+    CHAOS_TEST="$BUILD_DIR/distributed/kv_chaos_tests"
+    if [ -f "$CHAOS_TEST" ]; then
+        "$CHAOS_TEST" 2>/dev/null
+        CHAOS_RESULT=$?
+    else
+        print_error "Chaos test binary not found: $CHAOS_TEST"
+        CHAOS_RESULT=1
+    fi
+
+    if [ $ENGINE_RESULT -ne 0 ] || [ $DIST_RESULT -ne 0 ] || [ $CHAOS_RESULT -ne 0 ]; then
         TEST_RESULT=1
     else
         TEST_RESULT=0

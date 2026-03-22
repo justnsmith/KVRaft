@@ -39,10 +39,6 @@ void LogShipper::connectToPeers() {
 
     std::cout << "[LogShipper] Attempting to connect to " << peers_.size() << " peers..." << std::endl;
 
-    for (size_t i = 0; i < peers_.size(); i++) {
-        std::cout << "[LogShipper] DEBUG: Peer " << i << " = " << peers_[i].host << ":" << peers_[i].port << std::endl;
-    }
-
     for (auto &peer : peers_) {
         if (peer.connected && peer.socket_fd >= 0) {
             std::cout << "[LogShipper] Peer " << peer.host << ":" << peer.port << " already connected (fd=" << peer.socket_fd << ")"

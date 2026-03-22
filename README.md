@@ -410,7 +410,7 @@ Write throughput is bounded by the single writer thread. Read throughput scales 
 ### Unit tests
 
 ```bash
-# Run everything (engine + Raft)
+# Run everything (engine + Raft + chaos)
 ./scripts/test.sh
 
 # Engine tests only
@@ -418,6 +418,9 @@ Write throughput is bounded by the single writer thread. Read throughput scales 
 
 # Raft unit tests only
 ./build/distributed/kv_distributed_tests
+
+# Chaos / fault tolerance tests only
+./build/distributed/kv_chaos_tests
 ```
 
 **Engine test suites (146 tests total):**
@@ -434,15 +437,39 @@ Write throughput is bounded by the single writer thread. Read throughput scales 
 | `test_table_version` | Version copy-on-write, SSTable add/remove, VersionManager |
 | `test_write_queue` | MPSC ordering, batch pop, shutdown, multi-producer concurrency |
 
-**Raft test suites (23 tests total):**
+**Raft test suites (36 tests total):**
 
 | Suite | Tests | What's covered |
 |-------|-------|----------------|
 | `test_raft_serialization` | 8 | Roundtrip for all 4 RPC structs; pipe chars in values; empty key/value |
 | `test_raft_vote` | 7 | Term checks, double-vote prevention, log freshness (§5.4), step-down |
 | `test_raft_append_entries` | 8 | Heartbeat, stale term, missing prev entry, append, idempotency, conflict truncation, commit advance |
+| `test_raft_snapshot` | 13 | Snapshot data serialization, persistence, InstallSnapshot handling, log compaction, boundary conditions |
 
 Tests construct `RaftNode` objects and call `handleRequestVote` / `handleAppendEntries` directly — no threads or sockets, so tests are fast and deterministic.
+
+### Chaos / fault tolerance tests (12 tests)
+
+Spins up real multi-node Raft clusters in-process with TCP communication, then injects failures to verify the cluster recovers correctly.
+
+```bash
+./build/distributed/kv_chaos_tests
+```
+
+| Test | What it verifies |
+|------|-----------------|
+| `cluster_elects_leader` | 3-node cluster elects exactly one leader within timeout |
+| `data_replicated_to_all_nodes` | Writes through leader are applied on every follower |
+| `leader_failover_preserves_data` | After leader kill, data survives on remaining nodes |
+| `writes_succeed_after_failover` | New leader accepts writes after old leader dies |
+| `follower_failure_cluster_continues` | Losing 1 of 3 nodes doesn't block writes (2/3 quorum) |
+| `majority_loss_blocks_writes` | Losing 2 of 3 nodes prevents commits (no quorum) |
+| `follower_catches_up_after_rejoin` | Killed follower replays missed entries via AppendEntries on restart |
+| `old_leader_steps_down_on_rejoin` | Stale leader becomes follower when it discovers higher term |
+| `snapshot_based_recovery` | Follower recovers via InstallSnapshot after log compaction |
+| `concurrent_writes_under_failure` | Rapid writes under degraded quorum all land consistently |
+| `rapid_leader_kills` | Cluster stabilizes after two consecutive leader kills (5-node) |
+| `recovery_from_majority_loss` | Cluster resumes writes after quorum is restored |
 
 ### Integration tests (Docker)
 
@@ -460,7 +487,7 @@ Two jobs run on every push and pull request to `main`:
 
 | Job | What runs |
 |-----|-----------|
-| **Build, Test & Lint** | CMake build → engine tests → Raft unit tests → cppcheck static analysis |
+| **Build, Test & Lint** | CMake build → engine tests → Raft unit tests → chaos/fault tolerance tests → cppcheck static analysis |
 | **Docker Build & Integration Test** | Docker image build → 3-node cluster → leader election check → PUT/GET smoke test |
 
 ---
@@ -482,7 +509,7 @@ distributed-kv-storage/
 │   ├── failure/             # Heartbeat primitives
 │   ├── membership/          # Node registry
 │   ├── server/              # distributed::TcpServer (Raft-aware request router)
-│   └── tests/               # Raft unit tests (vote, AppendEntries, serialization)
+│   └── tests/               # Raft unit tests + chaos/fault tolerance tests
 │
 ├── server/                  # kv_server binary
 │   ├── include/             # ServerConfig, TcpServer, ConnectionHandler

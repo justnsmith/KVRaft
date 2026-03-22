@@ -70,3 +70,31 @@ add_test(
     NAME kv_distributed_tests
     COMMAND kv_distributed_tests
 )
+
+# ── Chaos / Fault Tolerance Tests ─────────────────────────────────────────────
+
+add_executable(kv_chaos_tests
+    tests/test_chaos.cpp
+)
+
+target_include_directories(kv_chaos_tests
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_SOURCE_DIR}/engine/include   # for test_framework.h
+)
+
+target_link_libraries(kv_chaos_tests
+    PRIVATE
+        kv_distributed
+        kv_engine_core
+)
+
+target_compile_options(kv_chaos_tests
+    PRIVATE
+        -Wall -Wextra -Wpedantic
+)
+
+add_test(
+    NAME kv_chaos_tests
+    COMMAND kv_chaos_tests
+)

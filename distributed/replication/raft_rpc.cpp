@@ -127,7 +127,13 @@ std::optional<RequestVoteReply> RaftRPC::sendRequestVote(size_t peer_idx, const 
         return std::nullopt;
     }
 
-    return RequestVoteReply::deserialize(reply_line.substr(1));
+    try {
+        return RequestVoteReply::deserialize(reply_line.substr(1));
+    } catch (const std::exception &) {
+        std::lock_guard<std::mutex> lock(conn_mutex_);
+        closePeerLocked(peer_idx);
+        return std::nullopt;
+    }
 }
 
 std::optional<AppendEntriesReply> RaftRPC::sendAppendEntries(size_t peer_idx, const AppendEntriesArgs &args) {
@@ -156,7 +162,13 @@ std::optional<AppendEntriesReply> RaftRPC::sendAppendEntries(size_t peer_idx, co
         return std::nullopt;
     }
 
-    return AppendEntriesReply::deserialize(reply_line.substr(1));
+    try {
+        return AppendEntriesReply::deserialize(reply_line.substr(1));
+    } catch (const std::exception &) {
+        std::lock_guard<std::mutex> lock(conn_mutex_);
+        closePeerLocked(peer_idx);
+        return std::nullopt;
+    }
 }
 
 std::optional<InstallSnapshotReply> RaftRPC::sendInstallSnapshot(size_t peer_idx, const InstallSnapshotArgs &args) {
@@ -193,7 +205,13 @@ std::optional<InstallSnapshotReply> RaftRPC::sendInstallSnapshot(size_t peer_idx
         return std::nullopt;
     }
 
-    return InstallSnapshotReply::deserialize(reply_line.substr(1));
+    try {
+        return InstallSnapshotReply::deserialize(reply_line.substr(1));
+    } catch (const std::exception &) {
+        std::lock_guard<std::mutex> lock(conn_mutex_);
+        closePeerLocked(peer_idx);
+        return std::nullopt;
+    }
 }
 
 } // namespace distributed
