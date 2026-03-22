@@ -144,6 +144,12 @@ class RaftNode {
     std::thread listener_thread_;
     int listen_fd_ = -1;
 
+    // Track per-connection threads so stop() can join them (avoids
+    // use-after-free from detached threads accessing a destroyed RaftNode).
+    std::mutex conn_threads_mutex_;
+    std::vector<std::thread> conn_threads_;
+    std::vector<int> conn_fds_; // parallel to conn_threads_
+
     // --- apply thread ------------------------------------------------------
     std::thread apply_thread_;
     std::condition_variable apply_cv_;

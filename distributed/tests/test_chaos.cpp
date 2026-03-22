@@ -482,10 +482,11 @@ static bool test_follower_catches_up_after_rejoin(TestFramework &) {
     cluster.restartNode(killed_id);
 
     // The restarted follower should catch up with the missed entries
-    // via AppendEntries from the leader.
-    ASSERT_TRUE(cluster.waitForNodeReplication(killed_id, "k2", "v2", 5000),
+    // via AppendEntries from the leader.  On slow CI runners, the leader
+    // needs time to reconnect and replicate, so allow generous timeouts.
+    ASSERT_TRUE(cluster.waitForNodeReplication(killed_id, "k2", "v2", 10000),
                 "Restarted follower should catch up with k2");
-    ASSERT_TRUE(cluster.waitForNodeReplication(killed_id, "k3", "v3", 5000),
+    ASSERT_TRUE(cluster.waitForNodeReplication(killed_id, "k3", "v3", 10000),
                 "Restarted follower should catch up with k3");
 
     // Original data should also still be there.

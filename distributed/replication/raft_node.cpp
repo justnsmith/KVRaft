@@ -105,6 +105,22 @@ void RaftNode::stop() {
     rpc_.stop();
 
     if (listener_thread_.joinable())  listener_thread_.join();
+
+    // Close all accepted connection fds to unblock recv() in handleConnection
+    // threads, then join them.  This prevents use-after-free when the RaftNode
+    // is destroyed while connection threads are still running.
+    {
+        std::lock_guard<std::mutex> lk(conn_threads_mutex_);
+        for (int fd : conn_fds_) {
+            ::shutdown(fd, SHUT_RDWR);
+        }
+        for (auto &t : conn_threads_) {
+            if (t.joinable()) t.join();
+        }
+        conn_threads_.clear();
+        conn_fds_.clear();
+    }
+
     if (election_thread_.joinable())  election_thread_.join();
     if (apply_thread_.joinable())     apply_thread_.join();
 
@@ -912,14 +928,16 @@ void RaftNode::listenerLoop() {
         }
 
         // Spawn one thread per peer connection so that slow or concurrent
-        // peers do not block each other.  A single-threaded accept+handle
-        // loop causes a livelock: while the listener is blocked reading from
-        // peer A, peer B cannot deliver heartbeats or votes, so its election
-        // timer fires and the cluster never stabilises.
-        std::thread([this, peer_fd] {
-            handleConnection(peer_fd);
-            close(peer_fd);
-        }).detach();
+        // peers do not block each other.  Tracked (not detached) so that
+        // stop() can join them before the RaftNode is destroyed.
+        {
+            std::lock_guard<std::mutex> lk(conn_threads_mutex_);
+            conn_fds_.push_back(peer_fd);
+            conn_threads_.emplace_back([this, peer_fd] {
+                handleConnection(peer_fd);
+                ::close(peer_fd);
+            });
+        }
     }
 }
 
