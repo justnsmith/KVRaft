@@ -1,4 +1,5 @@
 #include "raft_node.h"
+#include "metrics.h"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cstring>
@@ -306,6 +307,10 @@ void RaftNode::startElection() {
         vote_args = buildRequestVoteArgsLocked();
     }
 
+    metrics::Registry::instance().raft_elections_started.inc();
+    metrics::Registry::instance().raft_term.set(static_cast<int64_t>(new_term));
+    metrics::Registry::instance().raft_role.set(1); // candidate
+
     std::cout << "[RaftNode " << config_.node_id << "] Starting election for term "
               << new_term << std::endl;
 
@@ -372,6 +377,10 @@ void RaftNode::startElection() {
                 leader_state_.match_index[peer.port] = 0;
             }
 
+            metrics::Registry::instance().raft_elections_won.inc();
+            metrics::Registry::instance().raft_leader_changes.inc();
+            metrics::Registry::instance().raft_role.set(2); // leader
+
             std::cout << "[RaftNode " << config_.node_id << "] Won election for term "
                       << persistent_state_.current_term
                       << " (" << votes_received << "/" << (peer_count + 1) << " votes)"
@@ -416,6 +425,9 @@ void RaftNode::becomeFollowerLocked(uint64_t term) {
     resetElectionDeadlineLocked();
     election_cv_.notify_all();
 
+    metrics::Registry::instance().raft_term.set(static_cast<int64_t>(term));
+    metrics::Registry::instance().raft_role.set(0); // follower
+
     std::cout << "[RaftNode " << config_.node_id << "] Stepped down to FOLLOWER, term "
               << term << std::endl;
 }
@@ -425,6 +437,7 @@ void RaftNode::persistStateLocked() {
 }
 
 void RaftNode::sendHeartbeats() {
+    auto hb_start = std::chrono::steady_clock::now();
     {
         std::lock_guard<std::mutex> lk(raft_mutex_);
         if (role_ != NodeRole::LEADER) return;
@@ -503,6 +516,14 @@ void RaftNode::sendHeartbeats() {
     }
     for (auto &t : threads) t.join();
 
+    {
+        auto hb_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - hb_start).count();
+        metrics::Registry::instance().raft_heartbeats_sent.inc();
+        metrics::Registry::instance().raft_heartbeat_latency.observe(
+            static_cast<uint64_t>(hb_elapsed));
+    }
+
     // Process replies under lock (only for peers that got AppendEntries).
     {
         std::lock_guard<std::mutex> lk(raft_mutex_);
@@ -551,6 +572,7 @@ void RaftNode::sendHeartbeats() {
 // ── log replication (leader side) ───────────────────────────────────────────
 
 bool RaftNode::replicate(LogEntry entry) {
+    auto repl_start = std::chrono::steady_clock::now();
     uint64_t entry_index;
     uint64_t entry_term;
 
@@ -628,6 +650,13 @@ bool RaftNode::replicate(LogEntry entry) {
                     }
                 }
 
+                {
+                    auto repl_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - repl_start).count();
+                    metrics::Registry::instance().raft_entries_committed.inc();
+                    metrics::Registry::instance().raft_replication_latency.observe(
+                        static_cast<uint64_t>(repl_elapsed));
+                }
                 return volatile_state_.commit_index >= entry_index;
             }
 
@@ -1141,6 +1170,8 @@ void RaftNode::takeSnapshotLocked(uint64_t index, uint64_t term) {
     last_snapshot_index_ = index;
     last_snapshot_term_  = term;
     compactLogLocked(index);
+
+    metrics::Registry::instance().raft_snapshots_taken.inc();
 
     std::cout << "[RaftNode " << config_.node_id << "] Snapshot complete, log size="
               << log_.size() << std::endl;

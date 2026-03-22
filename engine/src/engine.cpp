@@ -1,4 +1,5 @@
 #include "engine.h"
+#include "metrics.h"
 
 LRUCache *StorageEngine::cacheShardFor(const std::string &key) const {
     if (cache_size_ == 0) return nullptr;
@@ -170,8 +171,10 @@ bool StorageEngine::get(const std::string &key, Entry &out) const {
         auto cached = shard->get(key);
         if (cached) {
             out = *cached;
+            metrics::Registry::instance().cache_hits.inc();
             return true;
         }
+        metrics::Registry::instance().cache_misses.inc();
     }
 
     std::optional<Entry> candidate{};
@@ -454,6 +457,7 @@ void StorageEngine::flushThreadLoop() {
         }
 
         if (memtable_to_flush) {
+            auto flush_start = std::chrono::steady_clock::now();
             std::map<std::string, Entry> snapshot = memtable_to_flush->snapshot();
 
             if (!snapshot.empty()) {
@@ -489,6 +493,11 @@ void StorageEngine::flushThreadLoop() {
 
                 scheduleCompaction();
             }
+
+            auto flush_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - flush_start).count();
+            metrics::Registry::instance().flushes_total.inc();
+            metrics::Registry::instance().flush_latency.observe(static_cast<uint64_t>(flush_elapsed));
 
             std::atomic_store(&immutable_memtable_, std::shared_ptr<MemTable>(nullptr));
 
@@ -668,7 +677,14 @@ void StorageEngine::compactionThreadLoop() {
         if (compaction_needed_.load(std::memory_order_acquire) && !compaction_paused_.load(std::memory_order_acquire)) {
             compaction_needed_.store(false, std::memory_order_release);
             compaction_in_progress_.store(true, std::memory_order_release);
-            maybeCompactBackground();
+            {
+                auto compact_start = std::chrono::steady_clock::now();
+                maybeCompactBackground();
+                auto compact_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - compact_start).count();
+                metrics::Registry::instance().compactions_total.inc();
+                metrics::Registry::instance().compaction_latency.observe(static_cast<uint64_t>(compact_elapsed));
+            }
             compaction_in_progress_.store(false, std::memory_order_release);
             {
                 std::lock_guard<std::mutex> lock(compaction_mutex_);

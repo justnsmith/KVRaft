@@ -1,6 +1,8 @@
 #include "tcp_server.h"
 #include "cluster_persistence.h"
 #include "connection_handler.h"
+#include "metrics.h"
+#include "metrics_server.h"
 #include "replication_types.h"
 
 #include <arpa/inet.h>
@@ -192,6 +194,10 @@ void TcpServer::run() {
 
     if (raft_node_) raft_node_->start();
 
+    // Start Prometheus metrics HTTP server.
+    metrics_server_ = std::make_unique<metrics::MetricsServer>(config_.metrics_port);
+    metrics_server_->start();
+
     std::cout << "[Server] Ready to accept connections" << std::endl;
     acceptLoop();
 }
@@ -201,6 +207,7 @@ void TcpServer::shutdown() {
 
     std::cout << "[Server] Shutting down..." << std::endl;
 
+    if (metrics_server_) metrics_server_->stop();
     if (raft_node_) raft_node_->stop();
 
     if (server_fd_ >= 0) {
@@ -234,6 +241,8 @@ void TcpServer::acceptLoop() {
 
         setSocketTimeout(client_fd, 30000);
         active_connections_++;
+        metrics::Registry::instance().connections_total.inc();
+        metrics::Registry::instance().connections_active.inc();
         thread_pool_->submit([this, client_fd]() {
             try { handleClient(client_fd); }
             catch (const std::exception &e) {
@@ -241,6 +250,7 @@ void TcpServer::acceptLoop() {
             }
             close(client_fd);
             active_connections_--;
+            metrics::Registry::instance().connections_active.dec();
         });
     }
 }
@@ -255,52 +265,70 @@ Response TcpServer::executeCommand(const Request &req) {
     try {
         // ── writes ────────────────────────────────────────────────────────────
         if (req.type == CommandType::PUT || req.type == CommandType::DELETE) {
+            auto &reg = metrics::Registry::instance();
+            bool is_put = (req.type == CommandType::PUT);
+            auto &latency = is_put ? reg.cmd_put_latency : reg.cmd_delete_latency;
+            auto &counter = is_put ? reg.cmd_put_total : reg.cmd_delete_total;
+            auto &errors  = is_put ? reg.cmd_put_errors : reg.cmd_delete_errors;
+            metrics::ScopedTimer timer(latency, &counter);
+
             if (!raft_node_) {
                 // Standalone mode: apply directly.
-                if (req.type == CommandType::PUT) {
-                    return engine_->put(req.key, req.value)
-                        ? Response::ok("STORED") : Response::error("STORE_FAILED");
+                if (is_put) {
+                    if (!engine_->put(req.key, req.value)) { errors.inc(); return Response::error("STORE_FAILED"); }
+                    return Response::ok("STORED");
                 } else {
-                    return engine_->del(req.key)
-                        ? Response::ok("DELETED") : Response::error("DELETE_FAILED");
+                    if (!engine_->del(req.key)) { errors.inc(); return Response::error("DELETE_FAILED"); }
+                    return Response::ok("DELETED");
                 }
             }
 
             if (raft_node_->role() != distributed::NodeRole::LEADER) {
+                errors.inc();
                 std::string lhp = raft_node_->leaderHostPort();
                 std::string msg = lhp.empty() ? "NOT_LEADER unknown" : "NOT_LEADER " + lhp;
                 return Response::error(msg);
             }
 
             distributed::LogEntry entry;
-            entry.op    = (req.type == CommandType::PUT)
-                            ? distributed::ReplicationOp::PUT
-                            : distributed::ReplicationOp::DELETE;
+            entry.op    = is_put ? distributed::ReplicationOp::PUT
+                                 : distributed::ReplicationOp::DELETE;
             entry.key   = req.key;
             entry.value = req.value;
 
-            if (!raft_node_->replicate(std::move(entry)))
+            if (!raft_node_->replicate(std::move(entry))) {
+                errors.inc();
                 return Response::error("REPLICATION_FAILED");
+            }
 
-            return Response::ok(req.type == CommandType::PUT ? "STORED" : "DELETED");
+            return Response::ok(is_put ? "STORED" : "DELETED");
         }
 
         // ── reads ─────────────────────────────────────────────────────────────
         if (req.type == CommandType::GET || req.type == CommandType::SCAN) {
+            auto &reg = metrics::Registry::instance();
+            bool is_get = (req.type == CommandType::GET);
+            auto &latency = is_get ? reg.cmd_get_latency : reg.cmd_scan_latency;
+            auto &counter = is_get ? reg.cmd_get_total : reg.cmd_scan_total;
+            auto &errors  = is_get ? reg.cmd_get_errors : reg.cmd_scan_errors;
+            metrics::ScopedTimer timer(latency, &counter);
+
             if (raft_node_ && config_.read_consistency == distributed::ReadConsistency::LINEARIZABLE) {
                 if (raft_node_->role() != distributed::NodeRole::LEADER) {
+                    errors.inc();
                     std::string lhp = raft_node_->leaderHostPort();
                     std::string msg = lhp.empty() ? "NOT_LEADER unknown" : "NOT_LEADER " + lhp;
                     return Response::error(msg);
                 }
                 if (!raft_node_->verifyLeadership()) {
+                    errors.inc();
                     std::string lhp = raft_node_->leaderHostPort();
                     std::string msg = lhp.empty() ? "NOT_LEADER unknown" : "NOT_LEADER " + lhp;
                     return Response::error(msg);
                 }
             }
 
-            if (req.type == CommandType::GET) {
+            if (is_get) {
                 Entry entry;
                 bool found = engine_->get(req.key, entry);
                 if (found && entry.type == EntryType::PUT)

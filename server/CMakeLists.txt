@@ -29,6 +29,7 @@ target_link_libraries(kv_server
     PRIVATE
         kv::engine
         kv::distributed
+        kv::metrics
         ZLIB::ZLIB
 )
 

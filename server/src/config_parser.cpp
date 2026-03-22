@@ -126,6 +126,9 @@ std::optional<ServerConfig> ConfigParser::load(const std::string &filepath) {
         // else leave as STALE (default)
     }
 
+    if (auto v = get("metrics.port"))
+        config.metrics_port = static_cast<uint16_t>(std::stoi(*v));
+
     // ── log summary ──────────────────────────────────────────────────────────
 
     std::cout << "[ConfigParser] Loaded node " << config.node_id

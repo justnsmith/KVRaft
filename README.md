@@ -17,6 +17,7 @@ A distributed key-value storage engine built from scratch in C++ and Go. Uses an
 - [Design](#design)
 - [Performance](#performance)
 - [Testing](#testing)
+- [Observability](#observability)
 - [Project Structure](#project-structure)
 
 ---
@@ -40,9 +41,11 @@ A distributed key-value storage engine built from scratch in C++ and Go. Uses an
 - **Stale and linearizable reads** — configurable per-node; linearizable reads send a heartbeat round before serving to confirm the node is still leader
 - **Client redirect** — writes or linearizable reads sent to a follower receive `-ERR NOT_LEADER host:port` so the client can retry directly against the leader
 
-### Networking
+### Networking & Observability
 - **Multi-threaded TCP server** with configurable thread pool
-- **Raft RPC listener** spawns a detached thread per peer connection (avoids livelock)
+- **Raft RPC listener** with tracked per-connection threads (clean shutdown, no use-after-free)
+- **Prometheus `/metrics` endpoint** — counters, gauges, and histograms for ops/sec, p99 latency, cache hit rate, Raft term/role, replication latency, compaction stats
+- **Pre-built Grafana dashboard** with 19 panels across 4 rows (Overview, Latency, Storage Engine, Raft Consensus)
 - **Go CLI** for human-friendly interaction
 
 ---
@@ -492,6 +495,68 @@ Two jobs run on every push and pull request to `main`:
 
 ---
 
+## Observability
+
+Every node exposes a Prometheus-compatible `/metrics` HTTP endpoint (default port 9090). A pre-built Grafana dashboard and Docker Compose stack are included for one-command monitoring setup.
+
+### Quick Start
+
+```bash
+cd monitoring
+docker compose up -d     # starts Prometheus + Grafana
+# Grafana: http://localhost:3000  (admin / admin)
+# Dashboard auto-provisions on first boot
+```
+
+### Exposed Metrics
+
+| Category | Metric | Type | Description |
+|----------|--------|------|-------------|
+| **Commands** | `kv_commands_total{cmd}` | counter | Total commands by type (put/get/delete/scan) |
+| | `kv_command_errors_total{cmd}` | counter | Failed commands by type |
+| | `kv_command_duration_seconds` | histogram | PUT latency (p50/p95/p99) |
+| | `kv_get_duration_seconds` | histogram | GET latency (p50/p95/p99) |
+| **Connections** | `kv_connections_active` | gauge | Current open client connections |
+| | `kv_connections_total` | counter | Total connections accepted |
+| **Engine** | `kv_engine_cache_hit_ratio` | gauge | LRU cache hit ratio (0–1) |
+| | `kv_engine_cache_hits_total` | counter | Cache hits |
+| | `kv_engine_cache_misses_total` | counter | Cache misses |
+| | `kv_engine_flushes_total` | counter | MemTable flushes to disk |
+| | `kv_engine_flush_duration_seconds` | histogram | Flush latency |
+| | `kv_engine_compactions_total` | counter | SSTable compactions |
+| | `kv_engine_compaction_duration_seconds` | histogram | Compaction latency |
+| **Raft** | `kv_raft_current_term` | gauge | Current Raft term |
+| | `kv_raft_role{role}` | gauge | Node role (follower/candidate/leader) |
+| | `kv_raft_elections_started_total` | counter | Elections triggered |
+| | `kv_raft_elections_won_total` | counter | Elections won |
+| | `kv_raft_leader_changes_total` | counter | Leader transitions |
+| | `kv_raft_entries_committed_total` | counter | Log entries committed |
+| | `kv_raft_replication_duration_seconds` | histogram | Entry replication latency |
+| | `kv_raft_heartbeats_sent_total` | counter | Heartbeat rounds sent |
+| | `kv_raft_heartbeat_duration_seconds` | histogram | Heartbeat round-trip latency |
+| | `kv_raft_snapshots_total` | counter | Snapshots taken |
+
+### Grafana Dashboard
+
+The dashboard (`monitoring/grafana/dashboards/kv-storage.json`) includes 19 panels organized in 4 rows:
+
+- **Overview** — Request rate by operation, error rate, active connections
+- **Latency** — PUT and GET p50/p95/p99 latency over time
+- **Storage Engine** — Cache hit ratio gauge, cache hits vs misses, flush & compaction rate, compaction p99 latency
+- **Raft Consensus** — Current term, node role, entries committed, elections, snapshots, leader changes, replication latency, heartbeat latency
+
+### Configuration
+
+Set the metrics port per node in `server.yaml`:
+
+```yaml
+metrics_port: 9090   # default; use 9190, 9290 for nodes 2, 3
+```
+
+Or pass it as a CLI flag. Prometheus scrape config in `monitoring/prometheus.yml` targets all three node ports by default.
+
+---
+
 ## Project Structure
 
 ```
@@ -518,6 +583,15 @@ distributed-kv-storage/
 ├── cli/                     # Go command-line client
 │   ├── cmd/                 # CLI entry point
 │   └── internal/            # Connection, command formatting
+│
+├── metrics/                 # Prometheus observability library
+│   ├── include/             # metrics.h (Counter, Gauge, Histogram), metrics_server.h
+│   └── src/                 # Prometheus text serialization, HTTP /metrics server
+│
+├── monitoring/              # Grafana + Prometheus stack
+│   ├── docker-compose.yml   # One-command Prometheus + Grafana setup
+│   ├── prometheus.yml       # Scrape config for 3-node cluster
+│   └── grafana/             # Auto-provisioned datasource + dashboard JSON
 │
 ├── docker/                  # Container setup
 │   ├── Dockerfile           # Multi-stage build (builder + minimal runtime)

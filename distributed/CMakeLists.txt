@@ -29,6 +29,11 @@ target_include_directories(kv_distributed
         ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
+target_link_libraries(kv_distributed
+    PUBLIC
+        kv::metrics
+)
+
 target_compile_options(kv_distributed
     PRIVATE
         -Wall -Wextra -Wpedantic

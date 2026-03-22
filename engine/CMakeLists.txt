@@ -44,6 +44,7 @@ target_compile_options(kv_engine_core
 target_link_libraries(kv_engine_core
     PUBLIC
         ZLIB::ZLIB
+        kv::metrics
 )
 
 # Canonical target name for consumers (server, future tools)

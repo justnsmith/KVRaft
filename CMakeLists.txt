@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 # Build all components
+add_subdirectory(metrics)
 add_subdirectory(engine)
 add_subdirectory(distributed)
 add_subdirectory(server)

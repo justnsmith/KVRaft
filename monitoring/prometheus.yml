@@ -1,0 +1,16 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  # Scrape the KV storage nodes.
+  # Each node exposes /metrics on its metrics_port (default 9090).
+  # For a 3-node cluster, add all three targets.
+  - job_name: "kv-storage"
+    static_configs:
+      - targets:
+          - "host.docker.internal:9090"   # node 1
+          - "host.docker.internal:9190"   # node 2
+          - "host.docker.internal:9290"   # node 3
+        labels:
+          cluster: "kv-dev"

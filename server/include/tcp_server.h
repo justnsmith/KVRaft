@@ -1,6 +1,7 @@
 #ifndef TCP_SERVER_H
 #define TCP_SERVER_H
 #include "engine.h"
+#include "metrics_server.h"
 #include "protocol.h"
 #include "replication_types.h"
 #include "raft_node.h"
@@ -53,6 +54,7 @@ struct ServerConfig {
 
     uint32_t    node_id          = 0;
     uint16_t    replication_port = 0;
+    uint16_t    metrics_port     = 9090; // Prometheus metrics HTTP port
     distributed::ReadConsistency read_consistency = distributed::ReadConsistency::STALE;
 
     std::vector<PeerConfig> peers;
@@ -82,6 +84,9 @@ class TcpServer {
     // Unified Raft node — handles leader election, log replication, and
     // heartbeats.  Replaces the old separate Leader / Follower instances.
     std::unique_ptr<distributed::RaftNode> raft_node_;
+
+    // Prometheus metrics HTTP server (serves /metrics endpoint).
+    std::unique_ptr<metrics::MetricsServer> metrics_server_;
 
     int server_fd_ = -1;
     std::atomic<bool> running_{false};
